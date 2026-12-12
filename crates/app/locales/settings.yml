@@ -4611,3 +4611,26 @@ settings.reset_undo:
   ru: "Отменить"
   fr: "Annuler"
   ko: "실행 취소"
+
+settings.history_tabs:
+  en: Tabs the history button lists
+  zh-TW: 歷史按鈕列出的分頁數
+  zh-CN: 历史按钮列出的标签数
+  de: Tabs in der Verlaufsliste
+  es: Pestañas que lista el historial
+  pt-BR: Abas listadas no histórico
+  ja: 履歴に表示するタブ数
+  ru: "Вкладок в списке истории"
+  fr: Onglets listés dans l'historique
+  ko: "기록에 표시할 탭 수"
+settings.history_files:
+  en: Files the history button lists
+  zh-TW: 歷史按鈕列出的檔案數
+  zh-CN: 历史按钮列出的文件数
+  de: Dateien in der Verlaufsliste
+  es: Archivos que lista el historial
+  pt-BR: Arquivos listados no histórico
+  ja: 履歴に表示するファイル数
+  ru: "Файлов в списке истории"
+  fr: Fichiers listés dans l'historique
+  ko: "기록에 표시할 파일 수"

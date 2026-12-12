@@ -951,6 +951,26 @@ pub(super) static ROWS: &[Row] = &[
     )
     .holds(on_off!(one_tab_per_folder)),
     Row::new(
+        (P::TabsWindows, G::Tabs, 40),
+        "history-tabs-max",
+        "settings.history_tabs",
+        tabs_sidebar::history_tabs,
+    )
+    .holds(plain!(history_tabs_max, |s| label_of(
+        &tabs_sidebar::history_count_options(),
+        &s.history_tabs_max
+    ))),
+    Row::new(
+        (P::TabsWindows, G::Tabs, 50),
+        "history-files-max",
+        "settings.history_files",
+        tabs_sidebar::history_files,
+    )
+    .holds(plain!(history_files_max, |s| label_of(
+        &tabs_sidebar::history_count_options(),
+        &s.history_files_max
+    ))),
+    Row::new(
         (P::TabsWindows, G::Tabs, 30),
         "new-tab",
         "settings.new_tab",

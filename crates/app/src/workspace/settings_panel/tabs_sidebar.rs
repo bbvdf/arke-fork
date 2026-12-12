@@ -49,6 +49,47 @@ pub(super) fn one_tab_per_folder(p: &Page<'_>, _: &mut Context<SettingsPanel>) -
     )
 }
 
+/// The counts the history button's two lists can be set to.
+pub(super) fn history_count_options() -> [(usize, Cow<'static, str>); 4] {
+    [
+        (10, "10".into()),
+        (20, "20".into()),
+        (50, "50".into()),
+        (100, "100".into()),
+    ]
+}
+
+/// How many tabs and files the history button lists (`sidebar/menu.rs`).
+pub(super) fn history_tabs(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::History,
+        t!("settings.history_tabs"),
+        None,
+        choice(
+            "history-tabs-max",
+            &history_count_options(),
+            p.s.history_tabs_max,
+            |st, v| st.history_tabs_max = v,
+            p.ui,
+        ),
+    )
+}
+
+pub(super) fn history_files(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::History,
+        t!("settings.history_files"),
+        None,
+        choice(
+            "history-files-max",
+            &history_count_options(),
+            p.s.history_files_max,
+            |st, v| st.history_files_max = v,
+            p.ui,
+        ),
+    )
+}
+
 /// What Ctrl+T does (#90).
 pub(super) fn new_tab_options() -> [(NewTabAction, Cow<'static, str>); 3] {
     [

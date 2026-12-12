@@ -859,6 +859,11 @@ pub(crate) struct Settings {
     pub(crate) tab_strip_place: TabStripPlace,
     /// Opening a folder in a new tab switches to a tab already showing it instead.
     pub(crate) one_tab_per_folder: bool,
+    /// How many tabs the history button remembers and lists (the Explorer History Menu mod's
+    /// "remembered tabs").
+    pub(crate) history_tabs_max: usize,
+    /// How many recent files the history button lists.
+    pub(crate) history_files_max: usize,
     /// What Ctrl+T does (#90).
     pub(crate) new_tab: NewTabAction,
     /// What closing the last tab does (#253, #255).
@@ -1195,6 +1200,8 @@ impl Default for Settings {
             tab_layout: TabLayout::default(),
             tab_strip_place: TabStripPlace::default(),
             one_tab_per_folder: true,
+            history_tabs_max: 20,
+            history_files_max: 12,
             new_tab: NewTabAction::default(),
             last_tab: LastTabAction::default(),
             density: Density::default(),

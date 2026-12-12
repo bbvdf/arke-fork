@@ -28,9 +28,6 @@ use crate::workspace::{Tab, Workspace};
 /// How many saved workspaces a tab's menu lists by name; the rest are in the Workspaces panel.
 const MENU_WORKSPACES: usize = 8;
 
-/// How many tabs and files the history menu lists: a longer menu wouldn't fit where it opened.
-const HISTORY_MAX: usize = 12;
-
 /// The types the history menu's files list keeps. The Shell "Recent" folder also records files
 /// programs open on their own (project files such as .bbmodel), which nobody launched; the list
 /// is the one the Explorer History Menu mod uses.
@@ -693,6 +690,11 @@ impl Workspace {
 
     /// The rows of a history list: the way back, then the closed tabs or the recent files.
     fn history_rows(&self, list: HistoryList, cx: &mut Context<Self>) -> Vec<SidebarRow> {
+        let (tabs_max, files_max) = {
+            let store = SettingsStore::global(cx);
+            let s = &store.read(cx).settings;
+            (s.history_tabs_max, s.history_files_max)
+        };
         let mut rows = vec![row(
             t!("history.back"),
             SidebarAction::History(HistoryList::Back),
@@ -703,7 +705,7 @@ impl Workspace {
             HistoryList::Tabs => rows.extend(
                 self.recent_tabs
                     .iter()
-                    .take(HISTORY_MAX)
+                    .take(tabs_max)
                     .map(|path| {
                         let label = path
                             .file_name()
@@ -714,7 +716,7 @@ impl Workspace {
             ),
             HistoryList::Files => {
                 let recent = self.history_files.clone().unwrap_or_default();
-                rows.extend(recent.into_iter().take(HISTORY_MAX).map(|path| {
+                rows.extend(recent.into_iter().take(files_max).map(|path| {
                     let label = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
