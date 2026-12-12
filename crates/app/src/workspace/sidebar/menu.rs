@@ -1309,7 +1309,7 @@ impl Workspace {
                 bytes,
             } => {
                 let bounds = image.size(0);
-                let side = |value: u32| crate::theme::scaled_px(value as f32);
+                let side = |value: gpui::DevicePixels| crate::theme::scaled_px(value.0 as f32);
                 (
                     div()
                         .p(pad)
@@ -1418,6 +1418,8 @@ impl Workspace {
             let mut rows: Vec<AnyElement> = Vec::with_capacity(level.items.len());
             for (ix, (label, action)) in level.items.iter().enumerate() {
                 let action = action.clone();
+                // The hover closure takes its own copy: the click one below keeps `action`.
+                let hover_action = action.clone();
                 let enabled = self.menu_row_enabled(&action);
                 // The file's or folder's own icon, as the file list has one on each row.
                 let shell_icon = icons.get(ix).cloned().flatten();
@@ -1489,7 +1491,7 @@ impl Workspace {
                                     this.close_history_preview(level_ix, ix, cx);
                                     return;
                                 }
-                                match &action {
+                                match &hover_action {
                                     SidebarAction::HistoryTab(path)
                                     | SidebarAction::FolderInMenu(path) => {
                                         this.close_history_preview(level_ix, ix, cx);
