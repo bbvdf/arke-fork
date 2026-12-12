@@ -7,7 +7,7 @@ use std::sync::Arc;
 use arke_core::filetype::FileKind;
 use gpui::{
     AnimationExt, AnyElement, App, ClickEvent, Context, KeyDownEvent, MouseDownEvent, Pixels,
-    Point, SharedString, Window, div, prelude::*, px, svg,
+    Point, SharedString, Window, div, img, prelude::*, px, svg,
 };
 use rust_i18n::t;
 
@@ -20,6 +20,7 @@ use crate::explorer::{
     Cues, MenuConfirm, MenuDismiss, MenuDown, MenuEnd, MenuHome, MenuLeft, MenuRight, MenuUp,
     access_key_text, access_text, assign_access, kind_icon,
 };
+use crate::media::{MediaKey, MediaStore, MenuIcon};
 use crate::settings::{FAVORITES_MAX, SettingsStore};
 use crate::shell::{Access, PlaceKind};
 use crate::theme::{self, UiFont as _};
@@ -632,6 +633,41 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The shell icon a history row shows, as the file list draws its own: a history tab's
+    /// folder, a recent file's. `None` until it is loaded (the row keeps its svg glyph
+    /// meanwhile); asking for it queues the read.
+    fn history_row_icon(
+        &self,
+        action: &SidebarAction,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<MenuIcon> {
+        let (path, folder) = match action {
+            SidebarAction::HistoryTab(path) => (path, true),
+            SidebarAction::OpenFile(path) => (path, false),
+            _ => return None,
+        };
+        let store = MediaStore::existing(cx)?;
+        // A Windows folder (Desktop, Downloads...) draws Arke's own icon, not the shell's.
+        if folder && store.read(cx).known_folder(path).is_some() {
+            return None;
+        }
+        let px = crate::media::icon_source_px(f32::from(theme::icon()), scale);
+        let key = if folder {
+            MediaKey::favorite_icon(path.clone(), px)
+        } else {
+            MediaKey::history_icon(path.clone(), px)
+        };
+        if let Some(image) = store.read(cx).get(&key) {
+            return Some(MenuIcon::new(image));
+        }
+        let view = cx.entity_id();
+        store.update(cx, move |store, cx| {
+            store.want_side(view, vec![key], cx);
+        });
+        None
+    }
+
     /// Reads the Windows recent list in the background: the history menu's files, kept to the
     /// types a person opens ([`HISTORY_FILE_TYPES`]). The menu shows what the last read found.
     fn refresh_history_files(&mut self, cx: &mut Context<Self>) {
@@ -640,13 +676,35 @@ impl Workspace {
         crate::explorer::spawn_thread("history-recent", move || {
             // The Shell "Recent" folder is read whether or not File Explorer shows recent
             // files in Quick access (`ShowRecent`): the Explorer History Menu mod reads it too,
-            // and the folder is kept up to date either way.
-            let files: Vec<PathBuf> = shell
+            // and the folder is kept up to date either way. The programs Explorer launched
+            // (its UserAssist counters) and what was typed into Win+R (RunMRU) are merged in as
+            // the mod merges them, then the list is kept to the types a person opens.
+            let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = shell
                 .recent_files(60)
                 .into_iter()
-                .map(|r| r.path)
-                .filter(|p| history_file_type(p))
+                .map(|recent| (recent.path, recent.used))
                 .collect();
+            candidates.extend(
+                shell
+                    .launched_files(60)
+                    .into_iter()
+                    .map(|recent| (recent.path, recent.used)),
+            );
+            candidates.sort_by_key(|(_, used)| std::cmp::Reverse(*used));
+            let mut files: Vec<PathBuf> = Vec::with_capacity(candidates.len());
+            for (path, _) in candidates {
+                if !history_file_type(&path) {
+                    continue;
+                }
+                // The same file can be in the recent folder and in the counters.
+                if files.iter().any(|seen| {
+                    seen.to_string_lossy()
+                        .eq_ignore_ascii_case(&path.to_string_lossy())
+                }) {
+                    continue;
+                }
+                files.push(path);
+            }
             let _ = tx.send(files);
         });
         cx.spawn(async move |this, cx| {
@@ -677,6 +735,12 @@ impl Workspace {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        // The rows' shell icons arrive from the media store: redraw the menu when they do.
+        if self.menu_icon_watch.is_none()
+            && let Some(store) = MediaStore::existing(cx)
+        {
+            self.menu_icon_watch = Some(cx.observe(&store, |_, _, cx| cx.notify()));
+        }
         self.refresh_history_files(cx);
         let items = vec![
             row(t!("history.tabs"), SidebarAction::History(HistoryList::Tabs)),
@@ -788,7 +852,7 @@ impl Workspace {
     fn history_submenu_panel(
         &mut self,
         max_h: Pixels,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
@@ -798,7 +862,13 @@ impl Workspace {
         for (ix, (label, action)) in sub.items.iter().enumerate() {
             let action = action.clone();
             let enabled = self.menu_row_enabled(&action);
-            let glyph = menu_glyph(&action);
+            // The file's or folder's own icon, as the file list has one on each row.
+            let shell_icon = self.history_row_icon(&action, window.scale_factor(), cx);
+            let glyph = if shell_icon.is_some() {
+                None
+            } else {
+                menu_glyph(&action)
+            };
             rows.push(
                 div()
                     .id(("history-submenu-item", ix))
@@ -818,6 +888,9 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .children(
+                                shell_icon.map(|icon| img(icon.shown()).size(theme::icon())),
+                            )
                             .children(glyph.map(|glyph| {
                                 svg()
                                     .path(glyph.path())
@@ -1350,7 +1423,7 @@ impl Workspace {
     fn sidebar_menu_panel(
         &mut self,
         max_h: Pixels,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
@@ -1388,14 +1461,21 @@ impl Workspace {
             let enabled = self.menu_row_enabled(&action);
             // "Expand to open folder" in the menu of the sidebar's empty space has its check.
             let checked = matches!(action, SidebarAction::ToggleFollow(true));
+            // A history row shows the file's or folder's own icon, as the file list does.
+            let shell_icon = self.history_row_icon(&action, window.scale_factor(), cx);
             // A history folder is drawn as a folder; the other rows get their command's icon.
-            let glyph = if folder { None } else { menu_glyph(&action) };
+            let glyph = if folder || shell_icon.is_some() {
+                None
+            } else {
+                menu_glyph(&action)
+            };
             let mark = div()
                 .size(theme::icon())
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
+                .children(shell_icon.map(|icon| img(icon.shown()).size(theme::icon())))
                 .when(folder, |d| {
                     d.child(kind_icon(FileKind::Folder, theme::icon()))
                 })

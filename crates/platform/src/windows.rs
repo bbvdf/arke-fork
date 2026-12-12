@@ -752,6 +752,114 @@ pub fn read_reg_raw(
     Some((kind.0, data))
 }
 
+/// The programs Explorer launched, as its UserAssist counters record them: (path, last run as
+/// FILETIME ticks), the same entries the Explorer History Menu mod lists. Only files that still
+/// exist; folders and the known-folder forms (`{GUID}\cmd.exe`) name no file and are skipped.
+/// Read only. Background thread: opens the registry and checks every path.
+pub fn user_assist_files() -> Vec<(PathBuf, u64)> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_BINARY};
+    const USER_ASSIST: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist";
+    let mut out = Vec::new();
+    for guid in reg_subkeys(HKEY_CURRENT_USER, USER_ASSIST) {
+        let count = format!(r"{USER_ASSIST}\{guid}\Count");
+        for name in reg_value_names(HKEY_CURRENT_USER, &count) {
+            // One counter block is a 72-byte REG_BINARY; the session counters are bigger and
+            // name no file.
+            let Some((kind, data)) = read_reg_raw(HKEY_CURRENT_USER, &count, &name) else {
+                continue;
+            };
+            if kind != REG_BINARY.0 || data.len() < 68 {
+                continue;
+            }
+            // The value names are ROT13-encoded paths.
+            let path = PathBuf::from(rot13(&name));
+            let drive = {
+                let text = path.to_string_lossy();
+                text.len() >= 3 && text.as_bytes()[1] == b':'
+            };
+            if !drive || !std::fs::metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+                continue;
+            }
+            // The last run time is the FILETIME at offset 60 (low half, then high half).
+            let ticks = u64::from(u32::from_le_bytes([data[60], data[61], data[62], data[63]]))
+                | (u64::from(u32::from_le_bytes([
+                    data[64], data[65], data[66], data[67],
+                ])) << 32);
+            out.push((path, ticks));
+        }
+    }
+    out
+}
+
+/// What was typed into Win+R, as its RunMRU list records it: existing files, newest first.
+/// `%APPDATA%` forms are expanded as the shell expands them; RunMRU's counter suffix is dropped.
+/// Read only. Background thread.
+pub fn run_mru_files() -> Vec<PathBuf> {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    const RUN_MRU: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU";
+    let Some(order) = read_reg_string(HKEY_CURRENT_USER, RUN_MRU, "MRUList") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for letter in order.chars() {
+        let Some(value) = read_reg_string(HKEY_CURRENT_USER, RUN_MRU, &letter.to_string()) else {
+            continue;
+        };
+        let mut command = value;
+        // The values end in `\1` (older builds used a 0x01 byte).
+        if command.ends_with("\\1") {
+            command.truncate(command.len() - 2);
+        } else if command.ends_with('\u{1}') {
+            command.pop();
+        }
+        let command = command.trim_end();
+        // A quoted program can hold spaces; otherwise the path ends at the first space.
+        let path = match command.strip_prefix('"') {
+            Some(rest) => rest.split('"').next().unwrap_or_default(),
+            None => command.split(' ').next().unwrap_or_default(),
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(expand_env(path));
+        if std::fs::metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// ROT13 over the ASCII letters, the encoding UserAssist stores its value names in.
+fn rot13(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let base = if c.is_ascii_lowercase() {
+                'a'
+            } else if c.is_ascii_uppercase() {
+                'A'
+            } else {
+                return c;
+            };
+            let offset = u32::from(c) - u32::from(base);
+            char::from_u32(u32::from(base) + (offset + 13) % 26).unwrap_or(c)
+        })
+        .collect()
+}
+
+/// `%APPDATA%\x` with the variables filled in (unknown ones kept).
+fn expand_env(text: &str) -> String {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let source = wide(text);
+    let mut expanded = vec![0u16; 1024];
+    // SAFETY: source is NUL-terminated; the buffer and its length are passed together.
+    let len = unsafe { ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), Some(&mut expanded)) }
+        as usize;
+    if len == 0 || len > expanded.len() {
+        return text.to_owned();
+    }
+    String::from_utf16_lossy(&expanded[..len.saturating_sub(1)])
+}
+
 /// Names of a registry key's values (empty if it can't be opened). Read only.
 pub fn reg_value_names(root: windows::Win32::System::Registry::HKEY, key: &str) -> Vec<String> {
     use windows::Win32::System::Registry::{HKEY, KEY_READ, RegEnumValueW, RegOpenKeyExW};

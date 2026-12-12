@@ -1583,6 +1583,43 @@ impl Shell for WinShell {
         out
     }
 
+    fn launched_files(&self, limit: usize) -> Vec<crate::home::RecentFile> {
+        debug_assert!(
+            !arke_core::fs::is_ui_thread(),
+            "launched_files must not run on the UI thread"
+        );
+        // A FILETIME (100 ns units since 1601) as a `SystemTime`.
+        let used = |ticks: u64| {
+            const EPOCH_DIFF: u64 = 11_644_473_600;
+            UNIX_EPOCH
+                .checked_add(std::time::Duration::from_secs(ticks / 10_000_000))
+                .and_then(|time| time.checked_sub(std::time::Duration::from_secs(EPOCH_DIFF)))
+                .unwrap_or(UNIX_EPOCH)
+        };
+        let mut out: Vec<crate::home::RecentFile> = Vec::new();
+        // The programs Explorer launched, by their last run time.
+        let mut launched = arke_platform::windows::user_assist_files();
+        launched.sort_by_key(|(_, ticks)| std::cmp::Reverse(*ticks));
+        for (path, ticks) in launched.into_iter().take(limit) {
+            out.push(crate::home::RecentFile {
+                path,
+                used: used(ticks),
+            });
+        }
+        // The Run dialog keeps no time of its own: its entries go after those, newest first.
+        for (index, path) in arke_platform::windows::run_mru_files()
+            .into_iter()
+            .take(limit)
+            .enumerate()
+        {
+            out.push(crate::home::RecentFile {
+                path,
+                used: UNIX_EPOCH - std::time::Duration::from_secs(1 + index as u64),
+            });
+        }
+        out
+    }
+
     fn remove_recent_file(&self, path: &Path) -> Result<(), ShellError> {
         use windows::Win32::UI::Shell::FOLDERID_Recent;
         debug_assert!(
