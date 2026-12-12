@@ -633,39 +633,46 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The shell icon a history row shows, as the file list draws its own: a history tab's
-    /// folder, a recent file's. `None` until it is loaded (the row keeps its svg glyph
-    /// meanwhile); asking for it queues the read.
-    fn history_row_icon(
+    /// The shell icon each history row shows, in order, as the file list draws its own: a
+    /// history tab's folder, a recent file's. `None` for a row whose icon isn't loaded yet (it
+    /// keeps its svg glyph) and for the rows that name no path. Asking for them marks the menu
+    /// as drawing in `window` and queues the reads.
+    fn history_row_icons(
         &self,
-        action: &SidebarAction,
-        scale: f32,
+        actions: &[SidebarAction],
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<MenuIcon> {
-        let (path, folder) = match action {
-            SidebarAction::HistoryTab(path) => (path, true),
-            SidebarAction::OpenFile(path) => (path, false),
-            _ => return None,
+    ) -> Vec<Option<MenuIcon>> {
+        let Some(store) = MediaStore::existing(cx) else {
+            return vec![None; actions.len()];
         };
-        let store = MediaStore::existing(cx)?;
-        // A Windows folder (Desktop, Downloads...) draws Arke's own icon, not the shell's.
-        if folder && store.read(cx).known_folder(path).is_some() {
-            return None;
-        }
-        let px = crate::media::icon_source_px(f32::from(theme::icon()), scale);
-        let key = if folder {
-            MediaKey::favorite_icon(path.clone(), px)
-        } else {
-            MediaKey::history_icon(path.clone(), px)
-        };
-        if let Some(image) = store.read(cx).get(&key) {
-            return Some(MenuIcon::new(image));
-        }
-        let view = cx.entity_id();
-        store.update(cx, move |store, cx| {
-            store.want_side(view, vec![key], cx);
+        let px = crate::media::icon_source_px(f32::from(theme::icon()), window.scale_factor());
+        let keys: Vec<Option<MediaKey>> = actions
+            .iter()
+            .map(|action| match action {
+                // A Windows folder (Desktop, Downloads...) draws Arke's own icon, not the
+                // shell's.
+                SidebarAction::HistoryTab(path) if store.read(cx).known_folder(path).is_none() => {
+                    Some(MediaKey::favorite_icon(path.clone(), px))
+                }
+                SidebarAction::OpenFile(path) => Some(MediaKey::history_icon(path.clone(), px)),
+                _ => None,
+            })
+            .collect();
+        let (window_id, view) = (window.window_handle().window_id(), cx.entity_id());
+        let wanted: Vec<MediaKey> = keys.iter().flatten().cloned().collect();
+        store.update(cx, |store, cx| {
+            store.drawing(window_id, view, cx);
+            store.want_side(view, wanted, cx);
         });
-        None
+        let store = store.read(cx);
+        keys.iter()
+            .map(|key| {
+                key.as_ref()
+                    .and_then(|key| store.get(key))
+                    .map(MenuIcon::new)
+            })
+            .collect()
     }
 
     /// Reads the Windows recent list in the background: the history menu's files, kept to the
@@ -686,7 +693,7 @@ impl Workspace {
                 .collect();
             candidates.extend(
                 shell
-                    .launched_files(60)
+                    .launched_files()
                     .into_iter()
                     .map(|recent| (recent.path, recent.used)),
             );
@@ -858,12 +865,18 @@ impl Workspace {
         let menu = self.menu.as_ref()?;
         let sub = menu.submenu.as_ref()?;
         let owner = sub.popup.owner();
+        let actions: Vec<SidebarAction> = sub
+            .items
+            .iter()
+            .map(|(_, action)| action.clone())
+            .collect();
+        let icons = self.history_row_icons(&actions, window, cx);
         let mut rows: Vec<AnyElement> = Vec::with_capacity(sub.items.len());
         for (ix, (label, action)) in sub.items.iter().enumerate() {
             let action = action.clone();
             let enabled = self.menu_row_enabled(&action);
             // The file's or folder's own icon, as the file list has one on each row.
-            let shell_icon = self.history_row_icon(&action, window.scale_factor(), cx);
+            let shell_icon = icons.get(ix).cloned().flatten();
             let glyph = if shell_icon.is_some() {
                 None
             } else {
@@ -1428,6 +1441,12 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
         let owner = menu.popup.owner();
+        let actions: Vec<SidebarAction> = menu
+            .items
+            .iter()
+            .map(|(_, action)| action.clone())
+            .collect();
+        let icons = self.history_row_icons(&actions, window, cx);
         let mut rows: Vec<AnyElement> = Vec::with_capacity(menu.items.len() * 2);
         for (ix, (label, action)) in menu.items.iter().enumerate() {
             if line_before(&menu.items, ix) {
@@ -1462,7 +1481,7 @@ impl Workspace {
             // "Expand to open folder" in the menu of the sidebar's empty space has its check.
             let checked = matches!(action, SidebarAction::ToggleFollow(true));
             // A history row shows the file's or folder's own icon, as the file list does.
-            let shell_icon = self.history_row_icon(&action, window.scale_factor(), cx);
+            let shell_icon = icons.get(ix).cloned().flatten();
             // A history folder is drawn as a folder; the other rows get their command's icon.
             let glyph = if folder || shell_icon.is_some() {
                 None

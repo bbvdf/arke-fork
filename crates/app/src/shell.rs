@@ -1425,9 +1425,8 @@ pub(crate) trait Shell: Send + Sync + 'static {
         Vec::new()
     }
     /// Programs Explorer launched (its UserAssist counters) and what was typed into Win+R
-    /// (RunMRU), newest first, at most `limit` each; folders excluded. Background thread.
-    fn launched_files(&self, limit: usize) -> Vec<crate::home::RecentFile> {
-        let _ = limit;
+    /// (RunMRU), newest first; folders excluded. Background thread.
+    fn launched_files(&self) -> Vec<crate::home::RecentFile> {
         Vec::new()
     }
     /// Takes `path` off the Windows recent list: deletes its shortcut(s) from the user's Recent

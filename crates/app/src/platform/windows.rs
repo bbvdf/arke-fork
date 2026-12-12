@@ -1583,35 +1583,36 @@ impl Shell for WinShell {
         out
     }
 
-    fn launched_files(&self, limit: usize) -> Vec<crate::home::RecentFile> {
+    fn launched_files(&self) -> Vec<crate::home::RecentFile> {
         debug_assert!(
             !arke_core::fs::is_ui_thread(),
             "launched_files must not run on the UI thread"
         );
-        // A FILETIME (100 ns units since 1601) as a `SystemTime`.
+        // A FILETIME (100 ns units since 1601) as a `SystemTime`, to the tick: the recent
+        // folder's times keep their fraction too, and the list is ordered by them.
         let used = |ticks: u64| {
             const EPOCH_DIFF: u64 = 11_644_473_600;
+            let secs = ticks / 10_000_000;
+            let nanos = u32::try_from(ticks % 10_000_000).unwrap_or(0) * 100;
             UNIX_EPOCH
-                .checked_add(std::time::Duration::from_secs(ticks / 10_000_000))
+                .checked_add(std::time::Duration::new(secs, nanos))
                 .and_then(|time| time.checked_sub(std::time::Duration::from_secs(EPOCH_DIFF)))
                 .unwrap_or(UNIX_EPOCH)
         };
+        // Every one is returned: the caller keeps its own list to the types a person opens and
+        // to the setting's count, as the Explorer History Menu mod does (it filters first).
         let mut out: Vec<crate::home::RecentFile> = Vec::new();
         // The programs Explorer launched, by their last run time.
         let mut launched = arke_platform::windows::user_assist_files();
         launched.sort_by_key(|(_, ticks)| std::cmp::Reverse(*ticks));
-        for (path, ticks) in launched.into_iter().take(limit) {
+        for (path, ticks) in launched {
             out.push(crate::home::RecentFile {
                 path,
                 used: used(ticks),
             });
         }
         // The Run dialog keeps no time of its own: its entries go after those, newest first.
-        for (index, path) in arke_platform::windows::run_mru_files()
-            .into_iter()
-            .take(limit)
-            .enumerate()
-        {
+        for (index, path) in arke_platform::windows::run_mru_files().into_iter().enumerate() {
             out.push(crate::home::RecentFile {
                 path,
                 used: UNIX_EPOCH - std::time::Duration::from_secs(1 + index as u64),
