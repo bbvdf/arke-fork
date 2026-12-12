@@ -618,16 +618,15 @@ impl Workspace {
         let shell = Arc::clone(&self.services.shell);
         let (tx, rx) = flume::bounded::<Vec<PathBuf>>(1);
         crate::explorer::spawn_thread("history-recent", move || {
-            let files = if shell.recent_files_enabled() {
-                shell
-                    .recent_files(60)
-                    .into_iter()
-                    .map(|r| r.path)
-                    .filter(|p| history_file_type(p))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // The Shell "Recent" folder is read whether or not File Explorer shows recent
+            // files in Quick access (`ShowRecent`): the Explorer History Menu mod reads it too,
+            // and the folder is kept up to date either way.
+            let files: Vec<PathBuf> = shell
+                .recent_files(60)
+                .into_iter()
+                .map(|r| r.path)
+                .filter(|p| history_file_type(p))
+                .collect();
             let _ = tx.send(files);
         });
         cx.spawn(async move |this, cx| {
@@ -705,10 +704,10 @@ impl Workspace {
 
     /// The rows of a history list: the way back, then the closed tabs or the recent files.
     fn history_rows(&self, list: HistoryList, cx: &mut Context<Self>) -> Vec<SidebarRow> {
-        let (tabs_max, files_max) = {
+        let (tabs_max, files_max, opened_folders) = {
             let store = SettingsStore::global(cx);
             let s = &store.read(cx).settings;
-            (s.history_tabs_max, s.history_files_max)
+            (s.history_tabs_max, s.history_files_max, s.recent.clone())
         };
         let mut rows = vec![row(
             t!("history.back"),
@@ -720,6 +719,13 @@ impl Workspace {
             // never empty on a fresh start.
             HistoryList::Tabs => {
                 let mut paths: Vec<PathBuf> = self.recent_tabs.iter().take(tabs_max).cloned().collect();
+                // The folders Arke itself remembers opening, so the list isn't empty on the
+                // first run of a build that records tab history from now on.
+                for folder in opened_folders {
+                    if !paths.iter().any(|p| crate::explorer::same_folder(p, &folder)) {
+                        paths.push(folder);
+                    }
+                }
                 for tab in &self.tabs {
                     let Some(path) = tab.view().read(cx).display_path().map(Path::to_path_buf) else {
                         continue;
