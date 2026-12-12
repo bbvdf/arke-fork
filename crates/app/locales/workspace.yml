@@ -2624,3 +2624,15 @@ history.back:
   ru: "Назад"
   fr: Retour
   ko: "뒤로"
+
+history.clear_tabs:
+  en: Clear tab history
+  zh-TW: 清除分頁歷史
+  zh-CN: 清除标签历史
+  de: Tab-Verlauf löschen
+  es: Borrar el historial de pestañas
+  pt-BR: Limpar histórico de abas
+  ja: タブ履歴を消去
+  ru: "Очистить историю вкладок"
+  fr: Effacer l'historique des onglets
+  ko: "탭 기록 지우기"

@@ -763,6 +763,11 @@ impl Single {
         }
     }
 
+    /// The popup itself, once open: a submenu's `Anchor::Beside` hangs off its parent's.
+    pub fn state(&self) -> Option<&std::rc::Rc<PopupState>> {
+        self.state.as_ref()
+    }
+
     /// The popup's window, once open.
     pub fn window(&self) -> Option<AnyWindowHandle> {
         self.state.as_ref()?.window()

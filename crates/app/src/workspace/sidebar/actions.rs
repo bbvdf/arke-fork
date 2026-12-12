@@ -132,6 +132,14 @@ impl Workspace {
             SidebarAction::Layout(layout) => self.run_layout_action(layout, window, cx),
             SidebarAction::ToggleFollow(on) => self.set_follow(!on, cx),
             SidebarAction::History(_) => {}
+            SidebarAction::ClearTabHistory => {
+                self.recent_tabs.clear();
+                self.closed.clear();
+                crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+                    s.update(|st| st.recent_tabs.clear(), cx);
+                });
+                cx.notify();
+            }
             SidebarAction::HistoryTab(path) => {
                 let at = self.tabs.len();
                 self.open_folder_tab(path, at, true, window, cx);

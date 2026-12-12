@@ -112,6 +112,8 @@ pub(super) enum SidebarAction {
     HistoryTab(PathBuf),
     /// The history menu, or one of its lists, in place of the open menu.
     History(HistoryList),
+    /// Forgets the tabs the history menu lists.
+    ClearTabHistory,
     Unsplit(usize),
     /// Close a split tab's active side (Ctrl+W).
     CloseSide(usize),

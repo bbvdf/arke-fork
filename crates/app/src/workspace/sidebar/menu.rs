@@ -96,6 +96,7 @@ const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         A::TabsToSide => Icon::TabsSide,
         A::ReopenClosedTab | A::RestoreAllRecycled => Icon::Restore,
         A::HistoryTab(_) => Icon::Folder,
+        A::ClearTabHistory => Icon::Trash,
         A::ReopenClosedAt(_) | A::History(_) => Icon::History,
         A::Unsplit(_) => Icon::Split,
         A::ShelfToHere { is_move: false } => Icon::Copy,
@@ -184,6 +185,7 @@ fn access_name(label: &str, action: &SidebarAction) -> Option<&'static str> {
         | A::Layout(_)
         | A::History(_)
         | A::HistoryTab(_)
+        | A::ClearTabHistory
         | A::ReopenClosedAt(_)
         | A::SetRecyclePinned(true) => return None,
     })
@@ -262,6 +264,7 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         A::Layout(action) => 20 + action.group(),
         // The history button's menu: the two lists it offers.
         A::History(_) => 21,
+        A::ClearTabHistory => 22,
     }
 }
 
@@ -326,8 +329,6 @@ pub(in crate::workspace) struct SidebarMenu {
 pub(in crate::workspace) struct HistorySubmenu {
     /// The row it hangs off: hovering another row closes or replaces it.
     row: usize,
-    /// Where its panel goes, in the menu's window.
-    anchor: Point<Pixels>,
     /// The list it shows: the files list fills in when the background read lands.
     list: HistoryList,
     items: Vec<SidebarRow>,
@@ -680,6 +681,7 @@ impl Workspace {
         let items = vec![
             row(t!("history.tabs"), SidebarAction::History(HistoryList::Tabs)),
             row(t!("history.files"), SidebarAction::History(HistoryList::Files)),
+            row(t!("history.clear_tabs"), SidebarAction::ClearTabHistory),
         ];
         self.open_sidebar_menu(position, items, cx);
     }
@@ -756,14 +758,10 @@ impl Workspace {
             return;
         }
         let rows = self.history_rows(list, cx);
-        let mut anchor = window.mouse_position();
-        anchor.x += theme::s_16();
-        anchor.y -= theme::s_8();
         let access = menu_access(&rows);
         if let Some(menu) = self.menu.as_mut() {
             menu.submenu = Some(HistorySubmenu {
                 row: ix,
-                anchor,
                 list,
                 items: rows,
                 popup: crate::popup::Single::new(),
@@ -831,10 +829,17 @@ impl Workspace {
                     .on_click(crate::popup::listener_in(
                         owner,
                         cx,
-                        move |this, _: &ClickEvent, window, cx| {
+                        move |this, e: &ClickEvent, window, cx| {
                             this.drop_stale_menu();
                             if this.menu.is_some() && enabled {
-                                this.run_sidebar_action(action.clone(), window, cx);
+                                // Shift shows the file in its folder, as the mod's rows do.
+                                let run = match &action {
+                                    SidebarAction::OpenFile(path) if e.modifiers().shift => {
+                                        SidebarAction::RevealFile(path.clone())
+                                    }
+                                    _ => action.clone(),
+                                };
+                                this.run_sidebar_action(run, window, cx);
                             }
                             cx.notify();
                         },
@@ -1183,42 +1188,55 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.sync_menu_keys(window, cx);
-        // A row's list (the History button's): its panel sits beside the menu.
-        if let Some(anchor_at) = self
-            .menu
-            .as_ref()
-            .and_then(|m| m.submenu.as_ref())
-            .map(|s| s.anchor)
-        {
-            let at = crate::popup::to_screen(window, anchor_at);
-            if let Some(menu) = self.menu.as_mut()
-                && let Some(sub) = menu.submenu.as_mut()
-            {
-                sub.popup.ensure(
-                    || crate::popup::Anchor::At(at.0, at.1),
-                    Self::submenu_popup,
-                    Self::history_submenu_panel,
-                    Self::close_history_submenu,
-                    window,
-                    cx,
-                );
-            }
-        }
         let told = self.told_menu_rows(cx);
+        {
+            let menu = self.menu.as_mut()?;
+            let at = crate::popup::to_screen(window, menu.position);
+            menu.popup.ensure(
+                || crate::popup::Anchor::At(at.0, at.1),
+                |this: &mut Self| this.menu.as_mut().map(|m| &mut m.popup),
+                Self::sidebar_menu_panel,
+                |this, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                },
+                window,
+                cx,
+            );
+        }
+        // A row's list (the History button's), hanging off the menu's own popup, beside its row
+        // in that popup's window: it stays while the menu is open, as a Windows submenu does.
+        let beside = self.menu.as_ref().and_then(|menu| {
+            let sub = menu.submenu.as_ref()?;
+            let parent = std::rc::Rc::downgrade(menu.popup.state()?);
+            let row_h = theme::h_ctl_sm() + theme::s_4();
+            let top = theme::s_4() + row_h * sub.row as f32;
+            Some((parent, top, row_h))
+        });
+        if let Some((parent, top, row_h)) = beside
+            && let Some(menu) = self.menu.as_mut()
+            && let Some(sub) = menu.submenu.as_mut()
+        {
+            sub.popup.ensure(
+                || crate::popup::Anchor::Beside {
+                    parent,
+                    row: std::rc::Rc::new(move || {
+                        Some(gpui::Bounds {
+                            origin: gpui::point(gpui::px(0.), gpui::px(f32::from(top))),
+                            size: gpui::size(gpui::px(1.), gpui::px(f32::from(row_h))),
+                        })
+                    }),
+                    pad: theme::s_4(),
+                },
+                Self::submenu_popup,
+                Self::history_submenu_panel,
+                Self::close_history_submenu,
+                window,
+                cx,
+            );
+        }
         let menu = self.menu.as_mut()?;
         let focus = menu.focus.clone();
-        let at = crate::popup::to_screen(window, menu.position);
-        menu.popup.ensure(
-            || crate::popup::Anchor::At(at.0, at.1),
-            |this: &mut Self| this.menu.as_mut().map(|m| &mut m.popup),
-            Self::sidebar_menu_panel,
-            |this, _, cx| {
-                this.menu = None;
-                cx.notify();
-            },
-            window,
-            cx,
-        );
         Some(
             div()
                 .id("sidebar-menu-keys")
