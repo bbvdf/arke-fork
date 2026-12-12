@@ -56,6 +56,122 @@ const MAX_MENU_LEVELS: usize = 4;
 /// The most rows one folder's column lists, so a folder with tens of thousands stays quick.
 const MAX_FOLDER_ROWS: usize = 200;
 
+/// How long the pointer rests on a row before its preview shows: the Folder Hover Menu mod's
+/// `previewDelayMs`.
+const HISTORY_PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(180);
+/// The preview's box and furniture, in points at 96 DPI, as the mod has them (`previewMaxWidth`,
+/// `previewMaxHeight`, `kPreviewPaddingDpi`, `kPreviewFooterHeightDpi`, `kPreviewTextLineHeightDpi`).
+const PREVIEW_MAX_W: f32 = 480.;
+const PREVIEW_MAX_H: f32 = 360.;
+const PREVIEW_PAD: f32 = 10.;
+const PREVIEW_FOOTER_H: f32 = 20.;
+const PREVIEW_TEXT_LINE_H: f32 = 15.;
+const PREVIEW_TEXT_SIZE: f32 = 12.;
+const PREVIEW_MAX_LINES: usize = 20;
+/// The file types the preview reads as text: the mod's `previewTextExtensions`.
+const PREVIEW_TEXT_TYPES: &[&str] = &[
+    "txt", "md", "log", "ini", "cfg", "conf", "json", "xml", "yaml", "yml", "toml", "csv", "c",
+    "h", "cpp", "hpp", "cs", "py", "js", "ts", "ps1", "bat", "cmd", "sh", "reg",
+];
+/// The picture types the preview decodes (the ones the build's `image` has).
+const PREVIEW_IMAGE_TYPES: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff", "ico"];
+
+/// What a preview's read found, handed back from its thread.
+enum PreviewRead {
+    Image {
+        rgba: image::RgbaImage,
+        size: (u32, u32),
+        bytes: u64,
+    },
+    Text {
+        lines: Vec<String>,
+        encoding: &'static str,
+        bytes: u64,
+    },
+    Info {
+        bytes: u64,
+    },
+}
+
+/// Reads what the preview shows of `path`: the picture brought into [`PREVIEW_MAX_W`] by
+/// [`PREVIEW_MAX_H`], the first lines of a text, or nothing but the size. Background thread.
+fn read_preview(path: &Path) -> PreviewRead {
+    let bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if PREVIEW_IMAGE_TYPES.contains(&ext.as_str())
+        && let Ok(picture) = image::open(path)
+    {
+        let size = (picture.width(), picture.height());
+        let shown = picture.thumbnail(PREVIEW_MAX_W as u32, PREVIEW_MAX_H as u32);
+        return PreviewRead::Image {
+            rgba: shown.to_rgba8(),
+            size,
+            bytes,
+        };
+    }
+    if PREVIEW_TEXT_TYPES.contains(&ext.as_str()) {
+        let mut head = Vec::new();
+        if let Ok(file) = std::fs::File::open(path) {
+            use std::io::Read as _;
+            let _ = file.take(16 * 1024).read_to_end(&mut head);
+        }
+        let (text, encoding) = decode_head(&head);
+        let lines: Vec<String> = text
+            .lines()
+            .take(PREVIEW_MAX_LINES)
+            .map(|line| truncate_middle(line.trim_end(), 80))
+            .collect();
+        if !lines.is_empty() {
+            return PreviewRead::Text {
+                lines,
+                encoding,
+                bytes,
+            };
+        }
+    }
+    PreviewRead::Info { bytes }
+}
+
+/// The head of a file as text, and the encoding it was in: UTF-16 with its BOM, else UTF-8
+/// (lossy where it isn't).
+fn decode_head(bytes: &[u8]) -> (String, &'static str) {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return (String::from_utf16_lossy(&units), "UTF-16 LE");
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[1], pair[0]]))
+            .collect();
+        return (String::from_utf16_lossy(&units), "UTF-16 BE");
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    (String::from_utf8_lossy(bytes).into_owned(), "UTF-8")
+}
+
+/// `bytes` as a short size: `1.2 MB`, `512 B`.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024. && unit + 1 < UNITS.len() {
+        value /= 1024.;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 /// The rows of a folder opened in the history menu's columns: its folders first, then its files,
 /// each by name. Read on a thread of its own (a network path can take its time).
 fn folder_rows(path: &Path) -> Vec<SidebarRow> {
@@ -415,6 +531,8 @@ pub(in crate::workspace) struct SidebarMenu {
     /// The list a row opens beside the menu (the History button's), as a Windows submenu: its
     /// panel sits to the right while the rows stay.
     submenu: Option<HistorySubmenu>,
+    /// What the row under the pointer shows of its file, after the pointer rests on it.
+    preview: Option<HistoryPreview>,
 }
 
 /// A submenu of [`SidebarMenu`]: its own panel, beside the row it hangs off.
@@ -441,6 +559,62 @@ enum LevelKind {
     History(HistoryList),
     /// A folder opened from a row of the column before it.
     Folder(PathBuf),
+}
+
+/// The preview a history row shows while the pointer rests on it: the file's picture, its first
+/// lines, or what it is. The sizes are the Folder Hover Menu mod's (`previewMaxWidth`,
+/// `previewMaxHeight` at 96 DPI, its padding and footer).
+struct HistoryPreview {
+    /// The column and row it hangs off: hovering another row takes it away.
+    level: usize,
+    row: usize,
+    path: PathBuf,
+    popup: crate::popup::Single,
+    content: PreviewContent,
+    /// The pointer has rested long enough (`HISTORY_PREVIEW_DELAY`): drawn from now on.
+    ready: bool,
+    /// Which hover this is: a later one throws away an earlier read's answer.
+    epoch: u64,
+}
+
+/// What a row's preview shows.
+enum PreviewContent {
+    Loading,
+    Image {
+        image: Arc<gpui::RenderImage>,
+        size: (u32, u32),
+        bytes: u64,
+    },
+    Text {
+        lines: Vec<String>,
+        encoding: &'static str,
+        bytes: u64,
+    },
+    /// Neither a picture nor text: the footer says what it is.
+    Info {
+        bytes: u64,
+    },
+}
+
+/// What a preview's read found, as the panel draws it.
+fn preview_content(read: PreviewRead) -> PreviewContent {
+    match read {
+        PreviewRead::Image { rgba, size, bytes } => PreviewContent::Image {
+            image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(rgba)])),
+            size,
+            bytes,
+        },
+        PreviewRead::Text {
+            lines,
+            encoding,
+            bytes,
+        } => PreviewContent::Text {
+            lines,
+            encoding,
+            bytes,
+        },
+        PreviewRead::Info { bytes } => PreviewContent::Info { bytes },
+    }
 }
 
 /// The second, dimmer text of a menu row: the folder a history entry is in.
@@ -678,6 +852,7 @@ impl Workspace {
             level: None,
             parent: None,
             submenu: None,
+            preview: None,
         });
         cx.stop_propagation();
         cx.notify();
@@ -758,7 +933,9 @@ impl Workspace {
             .map(|action| match action {
                 // A Windows folder (Desktop, Downloads...) draws Arke's own icon, not the
                 // shell's.
-                SidebarAction::HistoryTab(path) if store.read(cx).known_folder(path).is_none() => {
+                SidebarAction::HistoryTab(path) | SidebarAction::FolderInMenu(path)
+                    if store.read(cx).known_folder(path).is_none() =>
+                {
                     Some(MediaKey::favorite_icon(path.clone(), px))
                 }
                 SidebarAction::OpenFile(path) => Some(MediaKey::history_icon(path.clone(), px)),
@@ -987,8 +1164,9 @@ impl Workspace {
         });
         cx.notify();
         let (tx, rx) = flume::bounded::<Vec<SidebarRow>>(1);
+        let read = path.clone();
         crate::explorer::spawn_thread("history-folder", move || {
-            let _ = tx.send(folder_rows(&path));
+            let _ = tx.send(folder_rows(&read));
         });
         cx.spawn(async move |this, cx| {
             if let Ok(rows) = rx.recv_async().await {
@@ -1022,6 +1200,187 @@ impl Workspace {
             sub.levels.truncate(len);
             cx.notify();
         }
+    }
+
+    /// Shows what `path` is while the pointer rests on row `row` of column `level`.
+    fn preview_history_row(
+        &mut self,
+        level: usize,
+        row: usize,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        if menu
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.level == level && preview.row == row)
+        {
+            return;
+        }
+        let epoch = menu.preview.as_ref().map_or(1, |preview| preview.epoch + 1);
+        menu.preview = Some(HistoryPreview {
+            level,
+            row,
+            path: path.to_path_buf(),
+            popup: crate::popup::Single::new(),
+            content: PreviewContent::Loading,
+            ready: false,
+            epoch,
+        });
+        cx.notify();
+        let path = path.to_path_buf();
+        let (tx, rx) = flume::bounded::<PreviewRead>(1);
+        crate::explorer::spawn_thread("history-preview", move || {
+            let _ = tx.send(read_preview(&path));
+        });
+        cx.spawn(async move |this, cx| {
+            // The pointer resting this long is what shows it, as the mod's delay does.
+            cx.background_executor()
+                .timer(HISTORY_PREVIEW_DELAY)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(preview) = this.menu.as_mut().and_then(|menu| menu.preview.as_mut())
+                    && preview.epoch == epoch
+                {
+                    preview.ready = true;
+                    cx.notify();
+                }
+            });
+            if let Ok(read) = rx.recv_async().await {
+                let content = preview_content(read);
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(preview) = this.menu.as_mut().and_then(|menu| menu.preview.as_mut())
+                        && preview.epoch == epoch
+                    {
+                        preview.content = content;
+                        // Shown already: the rest fills in under it.
+                        preview.ready = true;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Takes the preview away: the pointer left its row, or a later hover replaced it.
+    fn close_history_preview(&mut self, level: usize, row: usize, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.as_mut()
+            && menu
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.level == level && preview.row == row)
+        {
+            menu.preview = None;
+            cx.notify();
+        }
+    }
+
+    /// [`crate::popup::Single::ensure`]'s way back to the preview.
+    fn preview_popup(this: &mut Self) -> Option<&mut crate::popup::Single> {
+        this.menu.as_mut()?.preview.as_mut().map(|p| &mut p.popup)
+    }
+
+    /// The preview's panel: the picture, the first lines, or the path, with a footer saying the
+    /// size (and the picture's dimensions or the text's encoding).
+    fn history_preview_panel(
+        &mut self,
+        _max_h: Pixels,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let preview = self.menu.as_ref()?.preview.as_ref()?;
+        let pad = crate::theme::scaled_px(PREVIEW_PAD);
+        let (body, footer): (AnyElement, String) = match &preview.content {
+            PreviewContent::Loading => (
+                div()
+                    .p(pad)
+                    .text_color(theme::text_muted())
+                    .child(t!("history.loading").into_owned())
+                    .into_any_element(),
+                String::new(),
+            ),
+            PreviewContent::Image {
+                image,
+                size,
+                bytes,
+            } => {
+                let bounds = image.size(0);
+                let side = |value: u32| crate::theme::scaled_px(value as f32);
+                (
+                    div()
+                        .p(pad)
+                        .child(img(image.clone()).w(side(bounds.width)).h(side(bounds.height)))
+                        .into_any_element(),
+                    format!("{} × {} · {}", size.0, size.1, human_size(*bytes)),
+                )
+            }
+            PreviewContent::Text {
+                lines,
+                encoding,
+                bytes,
+            } => (
+                div()
+                    .p(pad)
+                    .flex()
+                    .flex_col()
+                    .children(lines.iter().map(|line| {
+                        div()
+                            .h(crate::theme::scaled_px(PREVIEW_TEXT_LINE_H))
+                            .text_size(crate::theme::scaled_px(PREVIEW_TEXT_SIZE))
+                            .font_family("Consolas")
+                            .truncate()
+                            .child(line.clone())
+                    }))
+                    .into_any_element(),
+                format!("{} · {}", human_size(*bytes), encoding),
+            ),
+            PreviewContent::Info { bytes } => (
+                div()
+                    .p(pad)
+                    .child(preview.path.display().to_string())
+                    .into_any_element(),
+                human_size(*bytes),
+            ),
+        };
+        Some(
+            div()
+                .id("history-preview")
+                .occlude()
+                .flex()
+                .flex_col()
+                .max_w(crate::theme::scaled_px(PREVIEW_MAX_W))
+                .rounded(crate::theme::scaled_px(8.))
+                .bg(theme::overlay())
+                .shadow(theme::elev_menu())
+                .ui_font()
+                .text_size(theme::fs_14())
+                .child(body)
+                .when(!footer.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .h(crate::theme::scaled_px(PREVIEW_FOOTER_H))
+                            .px(pad)
+                            .flex()
+                            .items_center()
+                            .text_size(crate::theme::scaled_px(PREVIEW_TEXT_SIZE))
+                            .text_color(theme::text_muted())
+                            .child(footer),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// The preview's window went away: forget it.
+    fn close_history_preview_popup(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.preview = None;
+        }
+        cx.notify();
     }
 
     /// [`crate::popup::Single::ensure`]'s way back to the submenu.
@@ -1126,12 +1485,18 @@ impl Workspace {
                             cx,
                             move |this, hovered: &bool, _, cx| {
                                 if !*hovered {
+                                    // Off the row: what it showed goes at once.
+                                    this.close_history_preview(level_ix, ix, cx);
                                     return;
                                 }
                                 match &action {
                                     SidebarAction::HistoryTab(path)
                                     | SidebarAction::FolderInMenu(path) => {
+                                        this.close_history_preview(level_ix, ix, cx);
                                         this.expand_menu_folder(level_ix, path.clone(), cx)
+                                    }
+                                    SidebarAction::OpenFile(path) => {
+                                        this.preview_history_row(level_ix, ix, path, cx)
                                     }
                                     _ => this.trim_menu_levels(level_ix + 1, cx),
                                 }
@@ -1169,6 +1534,7 @@ impl Workspace {
             }
             columns.push(
                 div()
+                    .id(("history-column", level_ix))
                     .w(crate::theme::scaled_px(220.))
                     .flex_none()
                     .max_h(max_h)
@@ -1578,6 +1944,38 @@ impl Workspace {
                 Self::submenu_popup,
                 Self::history_submenu_panel,
                 Self::close_history_submenu,
+                window,
+                cx,
+            );
+        }
+        // A history row's preview, beside the row it names, in the column it is in.
+        let preview_beside = self.menu.as_ref().and_then(|menu| {
+            let sub = menu.submenu.as_ref()?;
+            let preview = menu.preview.as_ref().filter(|preview| preview.ready)?;
+            let parent = std::rc::Rc::downgrade(sub.popup.state()?);
+            let row_h = theme::h_ctl_sm() + theme::s_4();
+            let top = theme::s_4() + row_h * preview.row as f32;
+            let left = crate::theme::scaled_px(220.) * preview.level as f32;
+            Some((parent, top, left, row_h))
+        });
+        if let Some((parent, top, left, row_h)) = preview_beside
+            && let Some(menu) = self.menu.as_mut()
+            && let Some(preview) = menu.preview.as_mut()
+        {
+            preview.popup.ensure(
+                || crate::popup::Anchor::Beside {
+                    parent,
+                    row: std::rc::Rc::new(move || {
+                        Some(gpui::Bounds {
+                            origin: gpui::point(left, gpui::px(f32::from(top))),
+                            size: gpui::size(gpui::px(1.), gpui::px(f32::from(row_h))),
+                        })
+                    }),
+                    pad: theme::s_4(),
+                },
+                Self::preview_popup,
+                Self::history_preview_panel,
+                Self::close_history_preview_popup,
                 window,
                 cx,
             );
