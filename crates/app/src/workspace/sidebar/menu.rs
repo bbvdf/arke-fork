@@ -630,6 +630,17 @@ impl Workspace {
             if let Ok(files) = rx.recv_async().await {
                 let _ = this.update(cx, |this, cx| {
                     this.history_files = Some(files);
+                    // The list is open already (the read starts when the menu opens): put what
+                    // was just read in it, keeping the menu and its way back as they are.
+                    let rows = this.history_rows(HistoryList::Files, cx);
+                    if let Some(menu) = this.menu.as_mut()
+                        && menu.items.iter().any(|(_, a)| {
+                            matches!(a, SidebarAction::History(HistoryList::Files))
+                        })
+                    {
+                        menu.items = rows;
+                        menu.access = menu_access(&menu.items);
+                    }
                     cx.notify();
                 });
             }
@@ -701,19 +712,26 @@ impl Workspace {
         )];
         match list {
             // The tabs opened most recently, those still open too (the Explorer History Menu
-            // mod records them the same way).
-            HistoryList::Tabs => rows.extend(
-                self.recent_tabs
-                    .iter()
-                    .take(tabs_max)
-                    .map(|path| {
-                        let label = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        row(label.into(), SidebarAction::HistoryTab(path.clone()))
-                    }),
-            ),
+            // mod records them the same way): the tads still open come after, so the list is
+            // never empty on a fresh start.
+            HistoryList::Tabs => {
+                let mut paths: Vec<PathBuf> = self.recent_tabs.iter().take(tabs_max).cloned().collect();
+                for tab in &self.tabs {
+                    let Some(path) = tab.view().read(cx).display_path().map(Path::to_path_buf) else {
+                        continue;
+                    };
+                    if !paths.iter().any(|p| crate::explorer::same_folder(p, &path)) {
+                        paths.push(path);
+                    }
+                }
+                rows.extend(paths.into_iter().take(tabs_max).map(|path| {
+                    let label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    row(label.into(), SidebarAction::HistoryTab(path))
+                }));
+            }
             HistoryList::Files => {
                 let recent = self.history_files.clone().unwrap_or_default();
                 rows.extend(recent.into_iter().take(files_max).map(|path| {
