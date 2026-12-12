@@ -307,6 +307,9 @@ pub(in crate::workspace) struct SidebarMenu {
     has_keys: bool,
     /// The row the arrow keys are on.
     highlighted: Option<usize>,
+    /// Which list of the history menu is shown (`None`: its first level, or a menu that isn't
+    /// one): the files list fills in when the background read lands, and only if it is shown.
+    level: Option<HistoryList>,
     /// While a list opened from a row ("Show hidden items ›") is shown in its place: the rows it
     /// came from and that row, which Left and its first row go back to.
     parent: Option<(Vec<SidebarRow>, usize)>,
@@ -546,6 +549,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             has_keys: false,
             highlighted: None,
+            level: None,
             parent: None,
         });
         cx.stop_propagation();
@@ -634,9 +638,7 @@ impl Workspace {
                     // was just read in it, keeping the menu and its way back as they are.
                     let rows = this.history_rows(HistoryList::Files, cx);
                     if let Some(menu) = this.menu.as_mut()
-                        && menu.items.iter().any(|(_, a)| {
-                            matches!(a, SidebarAction::History(HistoryList::Files))
-                        })
+                        && menu.level == Some(HistoryList::Files)
                     {
                         menu.items = rows;
                         menu.access = menu_access(&menu.items);
@@ -681,6 +683,7 @@ impl Workspace {
                     return;
                 };
                 menu.items = items;
+                menu.level = None;
                 menu.highlighted = keyed.then_some(at);
             }
             HistoryList::Tabs | HistoryList::Files => {
@@ -691,6 +694,7 @@ impl Workspace {
                 });
                 let parent = std::mem::replace(&mut menu.items, rows);
                 menu.parent = Some((parent, from.unwrap_or(0)));
+                menu.level = Some(list);
                 let first = usize::from(menu.items.len() > 1);
                 menu.highlighted = keyed.then_some(first);
             }
