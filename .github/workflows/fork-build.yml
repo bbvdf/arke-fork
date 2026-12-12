@@ -32,7 +32,7 @@ jobs:
           ARKE_CHANNEL: nightly
           ARKE_VERSION: 0.2.0-fork
         run: cargo build --locked --profile release-fast -p arke-app --bin arke --target x86_64-pc-windows-msvc
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: arke-fork-windows-x64
           path: target/x86_64-pc-windows-msvc/release-fast/arke.exe
