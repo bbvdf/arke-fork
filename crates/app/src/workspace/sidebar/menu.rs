@@ -1,7 +1,8 @@
 //! The sidebar's menus (a folder's, a favorite's, a tab's, the window's, the back and
 //! forward history's): their rows, and the panel they are drawn in.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arke_core::filetype::FileKind;
 use gpui::{
@@ -29,6 +30,23 @@ const MENU_WORKSPACES: usize = 8;
 
 /// How many tabs and files the history menu lists: a longer menu wouldn't fit where it opened.
 const HISTORY_MAX: usize = 12;
+
+/// The types the history menu's files list keeps. The Shell "Recent" folder also records files
+/// programs open on their own (project files such as .bbmodel), which nobody launched; the list
+/// is the one the Explorer History Menu mod uses.
+const HISTORY_FILE_TYPES: &[&str] = &[
+    "exe", "txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "png", "jpg", "jpeg",
+    "gif", "bmp", "webp", "svg", "zip", "rar", "7z", "tar", "gz", "mp3", "wav", "flac", "mp4",
+    "mkv", "avi", "mov", "json", "xml", "csv", "bat", "cmd", "ps1", "py", "js", "html", "css",
+    "cpp", "h", "c", "java", "cs", "go", "rs", "ini", "toml", "yaml", "yml", "log",
+];
+
+/// Whether the history menu lists `path`: one of [`HISTORY_FILE_TYPES`].
+fn history_file_type(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| HISTORY_FILE_TYPES.contains(&e.as_str()))
+}
 
 /// Where a folder's menu was opened, for [`Workspace::folder_menu`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,7 +98,7 @@ const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         A::OpenCommandPalette => Icon::Bolt,
         A::TabsToSide => Icon::TabsSide,
         A::ReopenClosedTab | A::RestoreAllRecycled => Icon::Restore,
-        A::ReopenClosedAt(_) | A::History(_) => Icon::History,
+        A::ReopenClosedAt(_) | A::History(_) | A::HistoryTab(_) => Icon::History,
         A::Unsplit(_) => Icon::Split,
         A::ShelfToHere { is_move: false } => Icon::Copy,
         A::ShelfToHere { is_move: true } => Icon::Cut,
@@ -167,6 +185,7 @@ fn access_name(label: &str, action: &SidebarAction) -> Option<&'static str> {
         | A::TabsToSide
         | A::Layout(_)
         | A::History(_)
+        | A::HistoryTab(_)
         | A::ReopenClosedAt(_)
         | A::SetRecyclePinned(true) => return None,
     })
@@ -225,7 +244,8 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         | A::CloseDuplicateTabs
         | A::CloseAllTabs
         | A::ReopenClosedTab
-        | A::ReopenClosedAt(_) => 5,
+        | A::ReopenClosedAt(_)
+        | A::HistoryTab(_) => 5,
         A::Unsplit(_) | A::CloseSide(_) => 6,
         A::WindowMinimize | A::WindowMaximize | A::WindowRestore | A::WindowClose => 7,
         A::OpenSettings => 8,
@@ -591,6 +611,35 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Reads the Windows recent list in the background: the history menu's files, kept to the
+    /// types a person opens ([`HISTORY_FILE_TYPES`]). The menu shows what the last read found.
+    fn refresh_history_files(&mut self, cx: &mut Context<Self>) {
+        let shell = Arc::clone(&self.services.shell);
+        let (tx, rx) = flume::bounded::<Vec<PathBuf>>(1);
+        crate::explorer::spawn_thread("history-recent", move || {
+            let files = if shell.recent_files_enabled() {
+                shell
+                    .recent_files(60)
+                    .into_iter()
+                    .map(|r| r.path)
+                    .filter(|p| history_file_type(p))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let _ = tx.send(files);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(files) = rx.recv_async().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.history_files = Some(files);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// The history button's menu (`title_bar.rs`): the closed tabs and the files opened most
     /// recently, each one level down in place of this menu, as "Show hidden items ›" is.
     pub(in crate::workspace) fn open_recent_menu(
@@ -598,6 +647,7 @@ impl Workspace {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_history_files(cx);
         let items = vec![
             row(t!("history.tabs"), SidebarAction::History(HistoryList::Tabs)),
             row(t!("history.files"), SidebarAction::History(HistoryList::Files)),
@@ -648,20 +698,22 @@ impl Workspace {
             SidebarAction::History(HistoryList::Back),
         )];
         match list {
+            // The tabs opened most recently, those still open too (the Explorer History Menu
+            // mod records them the same way).
             HistoryList::Tabs => rows.extend(
-                self.closed
+                self.recent_tabs
                     .iter()
-                    .enumerate()
-                    .rev()
                     .take(HISTORY_MAX)
-                    .map(|(ix, closed)| {
-                        row(closed.menu_title().into(), SidebarAction::ReopenClosedAt(ix))
+                    .map(|path| {
+                        let label = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        row(label.into(), SidebarAction::HistoryTab(path.clone()))
                     }),
             ),
             HistoryList::Files => {
-                let recent = SettingsStore::try_global(cx)
-                    .map(|s| s.read(cx).settings.recent.clone())
-                    .unwrap_or_default();
+                let recent = self.history_files.clone().unwrap_or_default();
                 rows.extend(recent.into_iter().take(HISTORY_MAX).map(|path| {
                     let label = path
                         .file_name()

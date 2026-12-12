@@ -387,6 +387,12 @@ pub(crate) struct Workspace {
     pub(crate) active: usize,
     /// Recently closed tabs, newest last (Ctrl+Shift+T).
     closed: Vec<tabs::ClosedTab>,
+    /// The files the history menu lists: the Windows recent list, read in the background and
+    /// kept to the types a person opens; `None` until the first read finishes.
+    history_files: Option<Vec<PathBuf>>,
+    /// The folders of the tabs opened most recently, newest first: a tab still open is in it
+    /// too, as the Explorer History Menu mod records them. `HISTORY_TABS_MAX` of them.
+    recent_tabs: Vec<PathBuf>,
     /// The sidebar's own state: trees, menu, scrolling, keyboard, peek (`sidebar.rs` keeps it).
     sidebar: Entity<sidebar::Sidebar>,
     /// The window's small menu while open: a place's or heading's in the sidebar, a tab's, or the
@@ -640,6 +646,8 @@ impl Workspace {
         let sidebar_events = cx.subscribe_in(&sidebar, window, Self::on_sidebar_event);
         let mut this = Self {
             closed: Vec::new(),
+            history_files: None,
+            recent_tabs: Vec::new(),
             services,
             tabs: Vec::new(),
             active: 0,

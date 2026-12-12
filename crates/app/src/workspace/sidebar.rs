@@ -107,6 +107,9 @@ pub(super) enum SidebarAction {
     /// The closed tab at `ix` in `Workspace::closed` (0 the oldest): the history menu's rows
     /// bring back any of them, not only the last.
     ReopenClosedAt(usize),
+    /// A tab of the history menu: its folder, opened in a tab (the one showing it already
+    /// comes forward, as for any folder).
+    HistoryTab(PathBuf),
     /// The history menu, or one of its lists, in place of the open menu.
     History(HistoryList),
     Unsplit(usize),

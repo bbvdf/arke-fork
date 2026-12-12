@@ -2592,16 +2592,16 @@ history.title:
   fr: Historique
   ko: "기록"
 history.tabs:
-  en: Closed tabs
-  zh-TW: 已關閉的分頁
-  zh-CN: 最近关闭的标签
-  de: Geschlossene Tabs
-  es: Pestañas cerradas
-  pt-BR: Abas fechadas
-  ja: 閉じたタブ
-  ru: "Закрытые вкладки"
-  fr: Onglets fermés
-  ko: "닫은 탭"
+  en: Recent tabs
+  zh-TW: 最近開啟的分頁
+  zh-CN: 最近打开的标签
+  de: Zuletzt geöffnete Tabs
+  es: Pestañas recientes
+  pt-BR: Abas recentes
+  ja: 最近のタブ
+  ru: "Недавние вкладки"
+  fr: Onglets récents
+  ko: "최근 탭"
 history.files:
   en: Recent files
   zh-TW: 最近開啟的檔案

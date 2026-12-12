@@ -125,6 +125,10 @@ impl Workspace {
             SidebarAction::Layout(layout) => self.run_layout_action(layout, window, cx),
             SidebarAction::ToggleFollow(on) => self.set_follow(!on, cx),
             SidebarAction::History(_) => {}
+            SidebarAction::HistoryTab(path) => {
+                let at = self.tabs.len();
+                self.open_folder_tab(path, at, true, window, cx);
+            }
             SidebarAction::ReopenClosedAt(ix) => self.reopen_closed_at(ix, window, cx),
             SidebarAction::OpenFile(path) => {
                 crate::search_history::SearchHistory::record(&path, false, cx);

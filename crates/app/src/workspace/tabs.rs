@@ -14,6 +14,9 @@ use crate::settings::SettingsStore;
 /// Closed tabs remembered for Ctrl+Shift+T.
 const CLOSED_TABS_MAX: usize = 20;
 
+/// Tabs the history menu lists: the Explorer History Menu mod's default for them.
+const HISTORY_TABS_MAX: usize = 20;
+
 /// A closed tab: folder of each pane, its index, and which pane was active.
 pub(super) struct ClosedTab {
     paths: Vec<PathBuf>,
@@ -251,6 +254,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        self.remember_recent_tab(path.clone());
         let pane = self.make_pane(path, None, Instant::now(), window, cx);
         // A new tab takes its share again.
         self.release_tab_widths();
@@ -419,6 +423,19 @@ impl Workspace {
             paths,
             at: ix,
         });
+    }
+
+    /// The history menu's tabs: `path` moves to the front, once only, the newest kept.
+    fn remember_recent_tab(&mut self, path: PathBuf) {
+        if let Some(ix) = self
+            .recent_tabs
+            .iter()
+            .position(|p| crate::explorer::same_folder(p, &path))
+        {
+            self.recent_tabs.remove(ix);
+        }
+        self.recent_tabs.insert(0, path);
+        self.recent_tabs.truncate(HISTORY_TABS_MAX);
     }
 
     /// Reopens the most recently closed tab at its old index, with both panes if it was split.
