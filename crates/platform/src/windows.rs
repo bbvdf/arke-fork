@@ -757,14 +757,15 @@ pub fn read_reg_raw(
 /// only. Background thread.
 pub fn visible_processes() -> Vec<PathBuf> {
     use std::collections::HashSet;
-    use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
-    use windows::Win32::System::Threading::{
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
     };
+    use windows::core::BOOL;
 
     unsafe extern "system" fn with_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         // SAFETY: the caller passes the address of its own set, alive while EnumWindows runs.
