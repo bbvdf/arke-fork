@@ -298,7 +298,7 @@ pub(in crate::workspace) fn file_menu(path: &Path) -> Vec<SidebarRow> {
 
 pub(in crate::workspace) struct SidebarMenu {
     position: Point<Pixels>,
-    items: Vec<(SharedString, SidebarAction)>,
+    pub(super) items: Vec<(SharedString, SidebarAction)>,
     /// The tabs when it opened: rows name tabs by index, so a tab opened or closed meanwhile
     /// would make them act on the wrong one; the menu closes instead.
     tabs: Vec<u64>,

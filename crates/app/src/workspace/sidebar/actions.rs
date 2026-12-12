@@ -95,7 +95,7 @@ impl Workspace {
             let ix = self.menu.as_ref().and_then(|menu| {
                 menu.items
                     .iter()
-                    .position(|(_, a)| matches!(a, SidebarAction::History(l) if *l == *list))
+                    .position(|(_, a)| matches!(a, SidebarAction::History(l) if l == list))
             });
             if let Some(ix) = ix {
                 self.open_history_submenu(ix, window, cx);
