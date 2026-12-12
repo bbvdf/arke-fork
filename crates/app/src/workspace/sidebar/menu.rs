@@ -317,6 +317,22 @@ pub(in crate::workspace) struct SidebarMenu {
     /// The letter that picks each row (#795), and whether the underlines are drawn.
     access: Vec<Option<Access>>,
     cues: Cues,
+    /// The list a row opens beside the menu (the History button's), as a Windows submenu: its
+    /// panel sits to the right while the rows stay.
+    submenu: Option<HistorySubmenu>,
+}
+
+/// A submenu of [`SidebarMenu`]: its own panel, beside the row it hangs off.
+pub(in crate::workspace) struct HistorySubmenu {
+    /// The row it hangs off: hovering another row closes or replaces it.
+    row: usize,
+    /// Where its panel goes, in the menu's window.
+    anchor: Point<Pixels>,
+    /// The list it shows: the files list fills in when the background read lands.
+    list: HistoryList,
+    items: Vec<SidebarRow>,
+    popup: crate::popup::Single,
+    access: Vec<Option<Access>>,
 }
 
 /// The second, dimmer text of a menu row: the folder a history entry is in.
@@ -332,10 +348,7 @@ fn menu_detail(action: &SidebarAction) -> Option<SharedString> {
         }
         // The lists the history button opens in place of its menu.
         SidebarAction::History(HistoryList::Tabs | HistoryList::Files) => Some("›".into()),
-        // Where a history tab or file is, as the mod's tooltip shows its full path.
-        SidebarAction::HistoryTab(path) | SidebarAction::OpenFile(path) => {
-            path.parent().map(|dir| dir.display().to_string().into())
-        }
+
         _ => None,
     }
 }
@@ -556,6 +569,7 @@ impl Workspace {
             highlighted: None,
             level: None,
             parent: None,
+            submenu: None,
         });
         cx.stop_propagation();
         cx.notify();
@@ -642,10 +656,11 @@ impl Workspace {
                     // was just read in it, keeping the menu and its way back as they are.
                     let rows = this.history_rows(HistoryList::Files, cx);
                     if let Some(menu) = this.menu.as_mut()
-                        && menu.level == Some(HistoryList::Files)
+                        && let Some(sub) = menu.submenu.as_mut()
+                        && sub.list == HistoryList::Files
                     {
-                        menu.items = rows;
-                        menu.access = menu_access(&menu.items);
+                        sub.items = rows;
+                        sub.access = menu_access(&sub.items);
                     }
                     cx.notify();
                 });
@@ -705,6 +720,145 @@ impl Workspace {
         }
         menu.access = menu_access(&menu.items);
         cx.notify();
+    }
+
+    /// A row of the history menu: its list opens beside it, as a Windows submenu does. Another
+    /// row closes it, as in a Windows menu.
+    pub(in crate::workspace) fn open_history_submenu(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = self
+            .menu
+            .as_ref()
+            .and_then(|m| m.items.get(ix))
+            .and_then(|(_, a)| match a {
+                SidebarAction::History(HistoryList::Tabs) => Some(HistoryList::Tabs),
+                SidebarAction::History(HistoryList::Files) => Some(HistoryList::Files),
+                _ => None,
+            });
+        let Some(list) = list else {
+            if let Some(menu) = self.menu.as_mut()
+                && menu.submenu.take().is_some()
+            {
+                cx.notify();
+            }
+            return;
+        };
+        if self
+            .menu
+            .as_ref()
+            .and_then(|m| m.submenu.as_ref())
+            .is_some_and(|s| s.row == ix)
+        {
+            return;
+        }
+        let rows = self.history_rows(list, cx);
+        let mut anchor = window.mouse_position();
+        anchor.x += theme::s_16();
+        anchor.y -= theme::s_8();
+        let access = menu_access(&rows);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.submenu = Some(HistorySubmenu {
+                row: ix,
+                anchor,
+                list,
+                items: rows,
+                popup: crate::popup::Single::new(),
+                access,
+            });
+        }
+        cx.notify();
+    }
+
+    /// [`crate::popup::Single::ensure`]'s way back to the submenu.
+    fn submenu_popup(this: &mut Self) -> Option<&mut crate::popup::Single> {
+        this.menu.as_mut()?.submenu.as_mut().map(|s| &mut s.popup)
+    }
+
+    /// The submenu's window went away (the menu closed or moved): forget it.
+    fn close_history_submenu(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.submenu = None;
+        }
+        cx.notify();
+    }
+
+    /// The submenu's panel: the list's rows, drawn as the menu's are but without group lines.
+    fn history_submenu_panel(
+        &mut self,
+        max_h: Pixels,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let sub = menu.submenu.as_ref()?;
+        let owner = sub.popup.owner();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(sub.items.len());
+        for (ix, (label, action)) in sub.items.iter().enumerate() {
+            let action = action.clone();
+            let enabled = self.menu_row_enabled(&action);
+            let glyph = menu_glyph(&action);
+            rows.push(
+                div()
+                    .id(("history-submenu-item", ix))
+                    .a11y_menu_item(label.clone(), enabled, false, false)
+                    .h(theme::h_ctl_sm() + theme::s_4())
+                    .mx(theme::s_4())
+                    .px(theme::s_8())
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .rounded(theme::r_8())
+                    .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme::wash())))
+                    .child(
+                        div()
+                            .size(theme::icon())
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .children(glyph.map(|glyph| {
+                                svg()
+                                    .path(glyph.path())
+                                    .size(theme::icon())
+                                    .text_color(theme::text_muted())
+                            })),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                    .on_click(crate::popup::listener_in(
+                        owner,
+                        cx,
+                        move |this, _: &ClickEvent, window, cx| {
+                            this.drop_stale_menu();
+                            if this.menu.is_some() && enabled {
+                                this.run_sidebar_action(action.clone(), window, cx);
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .into_any_element(),
+            );
+        }
+        Some(
+            div()
+                .id("history-submenu")
+                .role(gpui::Role::Menu)
+                .occlude()
+                .min_w(crate::theme::scaled_px(220.))
+                .max_h(max_h)
+                .overflow_y_scroll()
+                .py(theme::s_4())
+                .rounded(theme::r_12())
+                .bg(theme::overlay())
+                .shadow(theme::elev_menu())
+                .ui_font()
+                .text_size(theme::fs_14())
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     /// The rows of a history list: the way back, then the closed tabs or the recent files.
@@ -1029,6 +1183,27 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.sync_menu_keys(window, cx);
+        // A row's list (the History button's): its panel sits beside the menu.
+        if let Some(anchor_at) = self
+            .menu
+            .as_ref()
+            .and_then(|m| m.submenu.as_ref())
+            .map(|s| s.anchor)
+        {
+            let at = crate::popup::to_screen(window, anchor_at);
+            if let Some(menu) = self.menu.as_mut()
+                && let Some(sub) = menu.submenu.as_mut()
+            {
+                sub.popup.ensure(
+                    || crate::popup::Anchor::At(at.0, at.1),
+                    Self::submenu_popup,
+                    Self::history_submenu_panel,
+                    Self::close_history_submenu,
+                    window,
+                    cx,
+                );
+            }
+        }
         let told = self.told_menu_rows(cx);
         let menu = self.menu.as_mut()?;
         let focus = menu.focus.clone();
@@ -1184,6 +1359,13 @@ impl Workspace {
             );
             // Where a history folder is, so two folders of the same name tell apart.
             let detail = menu_detail(&action);
+            // The full path under the pointer, as the Explorer History Menu mod's tooltip has it.
+            let row_path = match &action {
+                SidebarAction::HistoryTab(path) | SidebarAction::OpenFile(path) => {
+                    Some(path.display().to_string())
+                }
+                _ => None,
+            };
             let shortcut = self.menu_shortcut(&action, cx);
             let enabled = self.menu_row_enabled(&action);
             // "Expand to open folder" in the menu of the sidebar's empty space has its check.
@@ -1237,6 +1419,18 @@ impl Workspace {
                     })
                     // The row the arrow keys are on, as the file list's menu shows it.
                     .when(highlighted, |d| d.bg(theme::wash()))
+                    .when_some(row_path, |d, path| {
+                        d.tooltip(crate::workspace::tooltip(path))
+                    })
+                    .on_hover(crate::popup::listener_in(
+                        owner,
+                        cx,
+                        move |this, hovered: &bool, window, cx| {
+                            if *hovered {
+                                this.open_history_submenu(ix, window, cx);
+                            }
+                        },
+                    ))
                     .when(!enabled, |d| d.text_color(theme::text_disabled()))
                     .child(mark)
                     .child(

@@ -90,9 +90,16 @@ impl Workspace {
             self.open_menu_level(layout, cx);
             return;
         }
-        // The history menu's lists change the open menu in place, which stays.
+        // The history menu's lists open beside their row (a submenu), as in a Windows menu.
         if let SidebarAction::History(list) = &action {
-            self.open_history_level(*list, cx);
+            let ix = self.menu.as_ref().and_then(|menu| {
+                menu.items
+                    .iter()
+                    .position(|(_, a)| matches!(a, SidebarAction::History(l) if *l == *list))
+            });
+            if let Some(ix) = ix {
+                self.open_history_submenu(ix, window, cx);
+            }
             return;
         }
         self.menu = None;
