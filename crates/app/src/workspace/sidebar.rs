@@ -60,6 +60,26 @@ pub(super) use tabs::tab_layout_button;
 pub(super) use tiles::TILE_LIFT;
 pub(super) use tree::place_default_name;
 
+/// A list of the history menu (`workspace/sidebar/menu.rs`), opened in place of the menu it was
+/// picked from; `Back` brings that menu back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HistoryList {
+    Tabs,
+    Files,
+    Back,
+}
+
+/// The row of a closed tab in the history menu: the folder it showed, or its page's name.
+impl tabs::ClosedTab {
+    pub(in crate::workspace) fn menu_title(&self) -> String {
+        use rust_i18n::t;
+        match self.page_name() {
+            Some(page) => page,
+            None => self.first_folder_name(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SidebarAction {
     OpenInNewTab(PathBuf),
@@ -95,6 +115,11 @@ pub(super) enum SidebarAction {
     RenameTab(usize),
     TogglePinTab(usize),
     ReopenClosedTab,
+    /// The closed tab at `ix` in `Workspace::closed` (0 the oldest): the history menu's rows
+    /// bring back any of them, not only the last.
+    ReopenClosedAt(usize),
+    /// The history menu, or one of its lists, in place of the open menu.
+    History(HistoryList),
     Unsplit(usize),
     /// Close a split tab's active side (Ctrl+W).
     CloseSide(usize),
@@ -189,7 +214,10 @@ pub(super) enum SidebarAction {
 /// One row of a sidebar or Home menu.
 pub(super) type SidebarRow = (SharedString, SidebarAction);
 
-fn row(label: std::borrow::Cow<'_, str>, action: SidebarAction) -> SidebarRow {
+pub(in crate::workspace) fn row(
+    label: std::borrow::Cow<'_, str>,
+    action: SidebarAction,
+) -> SidebarRow {
     (label.into_owned().into(), action)
 }
 

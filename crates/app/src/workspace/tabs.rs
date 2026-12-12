@@ -28,6 +28,28 @@ pub(super) struct ClosedTab {
     page: Option<ClosedPage>,
 }
 
+impl ClosedTab {
+    /// The name of the page it showed, `None` for a folder tab: the history menu's row.
+    pub(super) fn page_name(&self) -> Option<String> {
+        use rust_i18n::t;
+        match self.page {
+            Some(ClosedPage::Home) => Some(t!("home.title").into_owned()),
+            Some(ClosedPage::Settings) => Some(t!("settings.title").into_owned()),
+            Some(ClosedPage::Recycle) => Some(t!("recycle.title").into_owned()),
+            None => None,
+        }
+    }
+
+    /// The name of the folder its first pane showed: the history menu's row for a folder tab.
+    pub(super) fn first_folder_name(&self) -> String {
+        self.paths
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
 /// A page a closed tab was showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClosedPage {
@@ -400,9 +422,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(closed) = self.closed.pop() else {
+        let Some(last) = self.closed.len().checked_sub(1) else {
             return;
         };
+        self.reopen_closed_at(last, window, cx);
+    }
+
+    /// Reopens the closed tab at `ix` in `closed` (0 the oldest) at its old index, with both
+    /// panes if it was split: the history menu brings back any of them, not only the last.
+    pub(super) fn reopen_closed_at(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ix >= self.closed.len() {
+            return;
+        }
+        let closed = self.closed.remove(ix);
         // Settings and the Recycle Bin exist once: when one is open in another tab, that tab
         // comes forward instead of a second copy.
         let existing = match closed.page {

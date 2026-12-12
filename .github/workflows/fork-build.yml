@@ -1,4 +1,4 @@
-# Fork builds: the Windows exe of this fork, uploaded as an artifact. This repository is a
+# Fork builds: the Windows exe of this fork and a type check of its tests. This repository is a
 # plain repository (not a GitHub fork), because a fork's workflows don't run and can't be enabled
 # through the API; `upstream` is the original Arke, pulled and merged by hand.
 name: fork-build
@@ -15,6 +15,10 @@ concurrency:
   group: fork-build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  ARKE_CHANNEL: nightly
+  ARKE_VERSION: 0.2.0-fork
+
 jobs:
   build:
     runs-on: windows-latest
@@ -24,16 +28,31 @@ jobs:
           fetch-depth: 0 # build.rs asks git for the commit
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: build
       # release-fast: no LTO, for trying a build on a device (Cargo.toml); a release build is
       # minutes slower and this fork's exe is for local use.
       - name: build arke.exe
         shell: bash
-        env:
-          ARKE_CHANNEL: nightly
-          ARKE_VERSION: 0.2.0-fork
         run: cargo build --locked --profile release-fast -p arke-app --bin arke --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
         with:
           name: arke-fork-windows-x64
           path: target/x86_64-pc-windows-msvc/release-fast/arke.exe
           if-no-files-found: error
+
+  # The tests are changed too (middle click, the history menu): check that they compile, in
+  # parallel with the build; the dev and release profiles don't share artifacts.
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: check
+      - name: check tests
+        shell: bash
+        run: cargo check --locked -p arke-app --tests --target x86_64-pc-windows-msvc

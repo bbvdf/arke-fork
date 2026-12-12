@@ -90,6 +90,11 @@ impl Workspace {
             self.open_menu_level(layout, cx);
             return;
         }
+        // The history menu's lists change the open menu in place, which stays.
+        if let SidebarAction::History(list) = &action {
+            self.open_history_level(*list, cx);
+            return;
+        }
         self.menu = None;
         match action {
             SidebarAction::ShelfToHere { .. }
@@ -119,6 +124,8 @@ impl Workspace {
             SidebarAction::SetSidebarPeek(on) => Self::set_sidebar_peek(on, cx),
             SidebarAction::Layout(layout) => self.run_layout_action(layout, window, cx),
             SidebarAction::ToggleFollow(on) => self.set_follow(!on, cx),
+            SidebarAction::History(_) => {}
+            SidebarAction::ReopenClosedAt(ix) => self.reopen_closed_at(ix, window, cx),
             SidebarAction::OpenFile(path) => {
                 crate::search_history::SearchHistory::record(&path, false, cx);
                 let shell = Arc::clone(&self.services.shell);

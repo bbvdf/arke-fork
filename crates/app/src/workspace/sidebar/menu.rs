@@ -11,7 +11,7 @@ use gpui::{
 use rust_i18n::t;
 
 use super::tree::place_default_name;
-use super::{SidebarAction, SidebarRow, row};
+use super::{HistoryList, SidebarAction, SidebarRow, row};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::explorer::{
@@ -25,6 +25,9 @@ use crate::workspace::{Tab, Workspace};
 
 /// How many saved workspaces a tab's menu lists by name; the rest are in the Workspaces panel.
 const MENU_WORKSPACES: usize = 8;
+
+/// How many tabs and files the history menu lists: a longer menu wouldn't fit where it opened.
+const HISTORY_MAX: usize = 12;
 
 /// Where a folder's menu was opened, for [`Workspace::folder_menu`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +79,7 @@ const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         A::OpenCommandPalette => Icon::Bolt,
         A::TabsToSide => Icon::TabsSide,
         A::ReopenClosedTab | A::RestoreAllRecycled => Icon::Restore,
+        A::ReopenClosedAt(_) | A::History(_) => Icon::History,
         A::Unsplit(_) => Icon::Split,
         A::ShelfToHere { is_move: false } => Icon::Copy,
         A::ShelfToHere { is_move: true } => Icon::Cut,
@@ -161,6 +165,8 @@ fn access_name(label: &str, action: &SidebarAction) -> Option<&'static str> {
         | A::OpenCommandPalette
         | A::TabsToSide
         | A::Layout(_)
+        | A::History(_)
+        | A::ReopenClosedAt(_)
         | A::SetRecyclePinned(true) => return None,
     })
 }
@@ -217,7 +223,8 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         | A::CloseTabsAfter(_)
         | A::CloseDuplicateTabs
         | A::CloseAllTabs
-        | A::ReopenClosedTab => 5,
+        | A::ReopenClosedTab
+        | A::ReopenClosedAt(_) => 5,
         A::Unsplit(_) | A::CloseSide(_) => 6,
         A::WindowMinimize | A::WindowMaximize | A::WindowRestore | A::WindowClose => 7,
         A::OpenSettings => 8,
@@ -234,6 +241,8 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         // Saving the tabs as a workspace, and the saved ones to open.
         A::SaveWorkspace | A::OpenWorkspace { .. } | A::MoreWorkspaces => 19,
         A::Layout(action) => 20 + action.group(),
+        // The history button's menu: the two lists it offers.
+        A::History(_) => 21,
     }
 }
 
@@ -299,6 +308,8 @@ fn menu_detail(action: &SidebarAction) -> Option<SharedString> {
         SidebarAction::OpenWorkspace { tabs, .. } => {
             Some(tn!("workspaces.tabs", *tabs).into_owned().into())
         }
+        // The lists the history button opens in place of its menu.
+        SidebarAction::History(HistoryList::Tabs | HistoryList::Files) => Some("›".into()),
         _ => None,
     }
 }
@@ -577,6 +588,107 @@ impl Workspace {
         }
         menu.access = menu_access(&menu.items);
         cx.notify();
+    }
+
+    /// The history button's menu (`title_bar.rs`): the closed tabs and the files opened most
+    /// recently, each one level down in place of this menu, as "Show hidden items ›" is.
+    pub(in crate::workspace) fn open_history_menu(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let items = vec![
+            row(t!("history.tabs"), SidebarAction::History(HistoryList::Tabs)),
+            row(t!("history.files"), SidebarAction::History(HistoryList::Files)),
+        ];
+        self.open_sidebar_menu(position, items, cx);
+    }
+
+    /// A history list, in place of the menu it was picked from: a row back on top, then what the
+    /// list holds, newest first. `Back` brings the menu it came from back, on its row.
+    pub(in crate::workspace) fn open_history_level(
+        &mut self,
+        list: HistoryList,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.history_rows(list, cx);
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        let keyed = menu.highlighted.is_some();
+        match list {
+            HistoryList::Back => {
+                let Some((items, at)) = menu.parent.take() else {
+                    return;
+                };
+                menu.items = items;
+                menu.highlighted = keyed.then_some(at);
+            }
+            HistoryList::Tabs | HistoryList::Files => {
+                let from = menu.highlighted.or_else(|| {
+                    menu.items
+                        .iter()
+                        .position(|(_, a)| matches!(a, SidebarAction::History(l) if *l == list))
+                });
+                let parent = std::mem::replace(&mut menu.items, rows);
+                menu.parent = Some((parent, from.unwrap_or(0)));
+                let first = usize::from(menu.items.len() > 1);
+                menu.highlighted = keyed.then_some(first);
+            }
+        }
+        menu.access = menu_access(&menu.items);
+        cx.notify();
+    }
+
+    /// The rows of a history list: the way back, then the closed tabs or the recent files.
+    fn history_rows(&self, list: HistoryList, cx: &mut Context<Self>) -> Vec<SidebarRow> {
+        let mut rows = vec![row(
+            t!("history.back"),
+            SidebarAction::History(HistoryList::Back),
+        )];
+        match list {
+            HistoryList::Tabs => rows.extend(
+                self.closed
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take(HISTORY_MAX)
+                    .map(|(ix, closed)| {
+                        row(closed.menu_title().into(), SidebarAction::ReopenClosedAt(ix))
+                    }),
+            ),
+            HistoryList::Files => {
+                let recent = SettingsStore::try_global(cx)
+                    .map(|s| s.read(cx).settings.recent.clone())
+                    .unwrap_or_default();
+                rows.extend(recent.into_iter().take(HISTORY_MAX).map(|path| {
+                    let label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    row(label.into(), SidebarAction::OpenFile(path))
+                }));
+            }
+            HistoryList::Back => {}
+        }
+        rows
+    }
+
+    /// The title row's history button: it opens the menu under the pointer.
+    pub(super) fn history_button(ws: gpui::WeakEntity<Self>) -> gpui::Stateful<gpui::Div> {
+        crate::components::IconButton::new(
+            "open-history",
+            Icon::History,
+            t!("history.title").into_owned(),
+        )
+        .size(crate::components::IconButtonSize::Compact)
+        .icon_color(theme::text_subtle())
+        .into_div()
+        .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            let at = window.mouse_position();
+            let _ = ws.update(cx, |this, cx| this.open_history_menu(at, cx));
+        })
+        .tooltip_below(t!("history.title").into_owned())
     }
 
     /// The open menu was opened from the keyboard: its access keys are underlined from the start.

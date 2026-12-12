@@ -685,6 +685,7 @@ impl Workspace {
         }));
         end.push(Self::workspaces_button(cx.entity().downgrade()).into_any_element());
         end.push(sidebar::tab_layout_button(true).into_any_element());
+        end.push(Self::history_button(cx.entity().downgrade()).into_any_element());
         // After the tabs, so it reads their layout of this frame.
         end.push(self.strip_watch(edges));
         end

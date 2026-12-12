@@ -2577,3 +2577,50 @@ layout.shown_done:
   ru: "«%{name}» показано"
   fr: "%{name} affiché"
   ko: "%{name}을(를) 표시했습니다"
+
+
+# ─── History menu (the title row's button)
+history.title:
+  en: History
+  zh-TW: 歷史
+  zh-CN: 历史
+  de: Verlauf
+  es: Historial
+  pt-BR: Histórico
+  ja: 履歴
+  ru: "Журнал"
+  fr: Historique
+  ko: "기록"
+history.tabs:
+  en: Closed tabs
+  zh-TW: 已關閉的分頁
+  zh-CN: 最近关闭的标签
+  de: Geschlossene Tabs
+  es: Pestañas cerradas
+  pt-BR: Abas fechadas
+  ja: 閉じたタブ
+  ru: "Закрытые вкладки"
+  fr: Onglets fermés
+  ko: "닫은 탭"
+history.files:
+  en: Recent files
+  zh-TW: 最近開啟的檔案
+  zh-CN: 最近打开的文件
+  de: Zuletzt geöffnete Dateien
+  es: Archivos recientes
+  pt-BR: Arquivos recentes
+  ja: 最近使ったファイル
+  ru: "Недавние файлы"
+  fr: Fichiers récents
+  ko: "최근 파일"
+history.back:
+  en: Back
+  zh-TW: 返回
+  zh-CN: 返回
+  de: Zurück
+  es: Atrás
+  pt-BR: Voltar
+  ja: 戻る
+  ru: "Назад"
+  fr: Retour
+  ko: "뒤로"
