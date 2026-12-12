@@ -424,7 +424,7 @@ impl Workspace {
     }
 
     /// The history menu's tabs: `path` moves to the front, once only, the newest kept.
-    fn remember_recent_tab(&mut self, path: PathBuf, cx: &App) {
+    fn remember_recent_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if let Some(ix) = self
             .recent_tabs
             .iter()
