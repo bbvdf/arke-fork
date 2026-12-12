@@ -2592,27 +2592,27 @@ history.title:
   fr: Historique
   ko: "기록"
 history.tabs:
-  en: Recent tabs
-  zh-TW: 最近開啟的分頁
-  zh-CN: 最近打开的标签
-  de: Zuletzt geöffnete Tabs
-  es: Pestañas recientes
-  pt-BR: Abas recentes
-  ja: 最近のタブ
-  ru: "Недавние вкладки"
-  fr: Onglets récents
-  ko: "최근 탭"
+  en: History tabs
+  zh-TW: 歷史分頁
+  zh-CN: 历史标签
+  de: Verlaufs-Tabs
+  es: Pestañas del historial
+  pt-BR: Abas do histórico
+  ja: 履歴のタブ
+  ru: "Вкладки истории"
+  fr: Onglets d'historique
+  ko: "기록 탭"
 history.files:
-  en: Recent files
-  zh-TW: 最近開啟的檔案
-  zh-CN: 最近打开的文件
-  de: Zuletzt geöffnete Dateien
-  es: Archivos recientes
-  pt-BR: Arquivos recentes
-  ja: 最近使ったファイル
-  ru: "Недавние файлы"
-  fr: Fichiers récents
-  ko: "최근 파일"
+  en: History files
+  zh-TW: 歷史檔案
+  zh-CN: 历史文件
+  de: Verlaufsdateien
+  es: Archivos del historial
+  pt-BR: Arquivos do histórico
+  ja: 履歴のファイル
+  ru: "Файлы истории"
+  fr: Fichiers d'historique
+  ko: "기록 파일"
 history.back:
   en: Back
   zh-TW: 返回
