@@ -46,6 +46,26 @@ fn history_file_type(path: &Path) -> bool {
         .is_some_and(|e| HISTORY_FILE_TYPES.contains(&e.as_str()))
 }
 
+/// The longest a history row's name gets; the middle is cut past it, as the Explorer History
+/// Menu mod does (`kMenuItemTitleChars`).
+const HISTORY_TITLE_CHARS: usize = 56;
+
+/// `text` past `max` characters with its middle cut out, both ends kept: the end of a long name
+/// tells more than its beginning.
+fn truncate_middle(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_owned();
+    }
+    let keep = max.saturating_sub(1);
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
 /// Where a folder's menu was opened, for [`Workspace::folder_menu`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::workspace) enum MenuFor {
@@ -97,6 +117,7 @@ const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         A::TabsToSide => Icon::TabsSide,
         A::ReopenClosedTab | A::RestoreAllRecycled => Icon::Restore,
         A::HistoryTab(_) => Icon::Folder,
+        A::HistoryEmpty(_) => return None,
         A::ClearTabHistory => Icon::Trash,
         A::ReopenClosedAt(_) | A::History(_) => Icon::History,
         A::Unsplit(_) => Icon::Split,
@@ -186,6 +207,7 @@ fn access_name(label: &str, action: &SidebarAction) -> Option<&'static str> {
         | A::Layout(_)
         | A::History(_)
         | A::HistoryTab(_)
+        | A::HistoryEmpty(_)
         | A::ClearTabHistory
         | A::ReopenClosedAt(_)
         | A::SetRecyclePinned(true) => return None,
@@ -877,6 +899,13 @@ impl Workspace {
             let enabled = self.menu_row_enabled(&action);
             // The file's or folder's own icon, as the file list has one on each row.
             let shell_icon = icons.get(ix).cloned().flatten();
+            // The full path under the pointer, as the mod's tooltip has it.
+            let row_path = match &action {
+                SidebarAction::HistoryTab(path) | SidebarAction::OpenFile(path) => {
+                    Some(path.display().to_string())
+                }
+                _ => None,
+            };
             let glyph = if shell_icon.is_some() {
                 None
             } else {
@@ -912,6 +941,9 @@ impl Workspace {
                             })),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                    .when_some(row_path, |d, path| {
+                        d.tooltip(crate::workspace::tooltip(path))
+                    })
                     .on_click(crate::popup::listener_in(
                         owner,
                         cx,
@@ -984,24 +1016,41 @@ impl Workspace {
                     }
                 }
                 rows.extend(paths.into_iter().take(tabs_max).map(|path| {
-                    let label = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
+                    let label = truncate_middle(
+                        &path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        HISTORY_TITLE_CHARS,
+                    );
                     row(label.into(), SidebarAction::HistoryTab(path))
                 }));
             }
             HistoryList::Files => {
                 let recent = self.history_files.clone().unwrap_or_default();
                 rows.extend(recent.into_iter().take(files_max).map(|path| {
-                    let label = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
+                    let label = truncate_middle(
+                        &path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        HISTORY_TITLE_CHARS,
+                    );
                     row(label.into(), SidebarAction::OpenFile(path))
                 }));
             }
             HistoryList::Back => {}
+        }
+        // Nothing to list: one gray row that says so, as the mod's menus have.
+        if rows.is_empty() {
+            let key = match list {
+                HistoryList::Files => "history.empty_files",
+                _ => "history.empty_tabs",
+            };
+            rows.push(row(
+                t!(key).into_owned().into(),
+                SidebarAction::HistoryEmpty(list),
+            ));
         }
         rows
     }
@@ -1424,7 +1473,11 @@ impl Workspace {
     /// Whether a menu row can run now; one that can't is shown gray (Reopen closed tab with none
     /// closed).
     fn menu_row_enabled(&self, action: &SidebarAction) -> bool {
-        !matches!(action, SidebarAction::ReopenClosedTab) || !self.closed.is_empty()
+        match action {
+            SidebarAction::HistoryEmpty(_) => false,
+            SidebarAction::ReopenClosedTab => !self.closed.is_empty(),
+            _ => true,
+        }
     }
 
     /// The tab, sidebar or history menu's panel, drawn in its own window. It looks like the file

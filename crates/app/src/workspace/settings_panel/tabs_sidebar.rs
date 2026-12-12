@@ -50,11 +50,13 @@ pub(super) fn one_tab_per_folder(p: &Page<'_>, _: &mut Context<SettingsPanel>) -
 }
 
 /// The counts the history button's two lists can be set to.
-pub(super) fn history_count_options() -> [(usize, Cow<'static, str>); 4] {
+pub(super) fn history_count_options() -> [(usize, Cow<'static, str>); 6] {
     [
         (10, "10".into()),
         (20, "20".into()),
+        (30, "30".into()),
         (50, "50".into()),
+        (75, "75".into()),
         (100, "100".into()),
     ]
 }

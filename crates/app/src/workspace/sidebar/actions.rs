@@ -142,7 +142,19 @@ impl Workspace {
             }
             SidebarAction::HistoryTab(path) => {
                 let at = self.tabs.len();
-                self.open_folder_tab(path, at, true, window, cx);
+                self.open_folder_tab(path.clone(), at, true, window, cx);
+                // Re-opening moves the folder out of the history, as the mod's rows do.
+                if let Some(ix) = self
+                    .recent_tabs
+                    .iter()
+                    .position(|p| crate::explorer::same_folder(p, &path))
+                {
+                    self.recent_tabs.remove(ix);
+                    let kept = self.recent_tabs.clone();
+                    crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+                        s.update(|st| st.recent_tabs = kept, cx);
+                    });
+                }
             }
             SidebarAction::ReopenClosedAt(ix) => self.reopen_closed_at(ix, window, cx),
             SidebarAction::OpenFile(path) => {

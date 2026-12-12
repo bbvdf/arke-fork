@@ -112,6 +112,8 @@ pub(super) enum SidebarAction {
     HistoryTab(PathBuf),
     /// The history menu, or one of its lists, in place of the open menu.
     History(HistoryList),
+    /// A history list with nothing in it: one gray row that says so, as the mod's menu has.
+    HistoryEmpty(HistoryList),
     /// Forgets the tabs the history menu lists.
     ClearTabHistory,
     Unsplit(usize),
