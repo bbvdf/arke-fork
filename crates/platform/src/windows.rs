@@ -752,6 +752,103 @@ pub fn read_reg_raw(
     Some((kind.0, data))
 }
 
+/// The programs with a window on screen right now, one path each (console hosts and Arke itself
+/// left out): what Explorer launched and still runs, as the mod's process scan keeps it. Read
+/// only. Background thread.
+pub fn visible_processes() -> Vec<PathBuf> {
+    use std::collections::HashSet;
+    use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+    use windows::Win32::System::Threading::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    unsafe extern "system" fn with_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: the caller passes the address of its own set, alive while EnumWindows runs.
+        let pids = unsafe { &mut *(lparam.0 as *mut HashSet<u32>) };
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let mut pid = 0u32;
+            // SAFETY: hwnd comes from EnumWindows; pid is a valid out pointer.
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+            if pid != 0 && pid != std::process::id() {
+                pids.insert(pid);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut pids: HashSet<u32> = HashSet::new();
+    // SAFETY: the callback only touches `pids`, which outlives the call.
+    let _ = unsafe { EnumWindows(Some(with_window), LPARAM((&raw mut pids) as isize)) };
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
+    // SAFETY: entry is sized for the call; the snapshot handle is closed below.
+    if unsafe { Process32FirstW(snapshot, &raw mut entry) }.is_ok() {
+        loop {
+            if pids.contains(&entry.th32ProcessID)
+                && let Some(path) = process_path(entry.th32ProcessID)
+            {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if name != "conhost.exe" && name != "openconsole.exe" && names.insert(name) {
+                    out.push(path);
+                }
+            }
+            // SAFETY: entry stays sized for every call.
+            if unsafe { Process32NextW(snapshot, &raw mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    // SAFETY: the snapshot handle came from CreateToolhelp32Snapshot and is closed once.
+    let _ = unsafe { CloseHandle(snapshot) };
+    out
+}
+
+/// The program behind `pid`.
+fn process_path(pid: u32) -> Option<PathBuf> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+    // SAFETY: a plain open, for the image name only.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = vec![0u16; 1024];
+    let mut len = u32::try_from(buf.len()).unwrap_or_default();
+    // SAFETY: buf holds len UTF-16 units; the call writes at most that many.
+    let read = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &raw mut len,
+        )
+    };
+    // SAFETY: the handle came from OpenProcess and is closed once.
+    let _ = unsafe { CloseHandle(process) };
+    read.ok()?;
+    Some(PathBuf::from(String::from_utf16_lossy(
+        &buf[..len as usize],
+    )))
+}
+
 /// The programs Explorer launched, as its UserAssist counters record them: (path, last run as
 /// FILETIME ticks), the same entries the Explorer History Menu mod lists. Only files that still
 /// exist; folders and the known-folder forms (`{GUID}\cmd.exe`) name no file and are skipped.

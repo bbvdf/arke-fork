@@ -980,6 +980,14 @@ impl Workspace {
                     .into_iter()
                     .map(|recent| (recent.path, recent.used)),
             );
+            // The programs running with a window right now: the shell's history misses those
+            // started without it (a launcher, a command line), as the mod's process scan notes.
+            let now = std::time::SystemTime::now();
+            candidates.extend(
+                arke_platform::windows::visible_processes()
+                    .into_iter()
+                    .map(|path| (path, now)),
+            );
             candidates.sort_by_key(|(_, used)| std::cmp::Reverse(*used));
             let mut files: Vec<PathBuf> = Vec::with_capacity(candidates.len());
             for (path, _) in candidates {
@@ -1140,6 +1148,8 @@ impl Workspace {
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
+        // A preview belongs to the row it was asked for: opening or closing columns takes it away.
+        menu.preview = None;
         let Some(sub) = menu.submenu.as_mut() else {
             return;
         };
@@ -1193,11 +1203,13 @@ impl Workspace {
     /// Drops the columns past `len` (pointing at a row that opens nothing closes what is beside
     /// it), keeping the one it is in.
     pub(in crate::workspace) fn trim_menu_levels(&mut self, len: usize, cx: &mut Context<Self>) {
-        if let Some(menu) = self.menu.as_mut()
-            && let Some(sub) = menu.submenu.as_mut()
-            && sub.levels.len() > len
-        {
-            sub.levels.truncate(len);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.preview = None;
+            if let Some(sub) = menu.submenu.as_mut()
+                && sub.levels.len() > len
+            {
+                sub.levels.truncate(len);
+            }
             cx.notify();
         }
     }
