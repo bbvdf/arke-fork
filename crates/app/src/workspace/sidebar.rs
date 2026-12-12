@@ -114,6 +114,9 @@ pub(super) enum SidebarAction {
     History(HistoryList),
     /// A history list with nothing in it: one gray row that says so, as the mod's menu has.
     HistoryEmpty(HistoryList),
+    /// A folder in the history menu's columns: hovering or clicking it opens its contents in the
+    /// column beside it, as the folder menus do, instead of opening it in a tab.
+    FolderInMenu(PathBuf),
     /// Forgets the tabs the history menu lists.
     ClearTabHistory,
     Unsplit(usize),

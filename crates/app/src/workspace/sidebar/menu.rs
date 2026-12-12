@@ -50,6 +50,71 @@ fn history_file_type(path: &Path) -> bool {
 /// Menu mod does (`kMenuItemTitleChars`).
 const HISTORY_TITLE_CHARS: usize = 56;
 
+/// The most columns the history submenu opens: more would run past the screen.
+const MAX_MENU_LEVELS: usize = 4;
+
+/// The most rows one folder's column lists, so a folder with tens of thousands stays quick.
+const MAX_FOLDER_ROWS: usize = 200;
+
+/// The rows of a folder opened in the history menu's columns: its folders first, then its files,
+/// each by name. Read on a thread of its own (a network path can take its time).
+fn folder_rows(path: &Path) -> Vec<SidebarRow> {
+    let unnamed = |path: &Path| {
+        truncate_middle(
+            &path
+                .file_name()
+                .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
+            HISTORY_TITLE_CHARS,
+        )
+    };
+    let Ok(read) = std::fs::read_dir(path) else {
+        return vec![(
+            t!("history.no_access").into_owned().into(),
+            SidebarAction::HistoryEmpty(HistoryList::Files),
+        )];
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in read.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            dirs.push(entry.path());
+        } else {
+            files.push(entry.path());
+        }
+    }
+    let by_name = |a: &PathBuf, b: &PathBuf| {
+        a.file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .cmp(&b.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+    };
+    dirs.sort_by(by_name);
+    files.sort_by(by_name);
+    let mut rows: Vec<SidebarRow> = dirs
+        .into_iter()
+        .take(MAX_FOLDER_ROWS)
+        .map(|dir| (unnamed(&dir).into(), SidebarAction::FolderInMenu(dir)))
+        .collect();
+    let room = MAX_FOLDER_ROWS.saturating_sub(rows.len());
+    rows.extend(
+        files
+            .into_iter()
+            .take(room)
+            .map(|file| (unnamed(&file).into(), SidebarAction::OpenFile(file))),
+    );
+    if rows.is_empty() {
+        rows.push((
+            t!("history.empty_folder").into_owned().into(),
+            SidebarAction::HistoryEmpty(HistoryList::Files),
+        ));
+    }
+    rows
+}
+
 /// `text` past `max` characters with its middle cut out, both ends kept: the end of a long name
 /// tells more than its beginning.
 fn truncate_middle(text: &str, max: usize) -> String {
@@ -118,6 +183,7 @@ const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         A::ReopenClosedTab | A::RestoreAllRecycled => Icon::Restore,
         A::HistoryTab(_) => Icon::Folder,
         A::HistoryEmpty(_) => return None,
+        A::FolderInMenu(_) => Icon::Folder,
         A::ClearTabHistory => Icon::Trash,
         A::ReopenClosedAt(_) | A::History(_) => Icon::History,
         A::Unsplit(_) => Icon::Split,
@@ -208,6 +274,7 @@ fn access_name(label: &str, action: &SidebarAction) -> Option<&'static str> {
         | A::History(_)
         | A::HistoryTab(_)
         | A::HistoryEmpty(_)
+        | A::FolderInMenu(_)
         | A::ClearTabHistory
         | A::ReopenClosedAt(_)
         | A::SetRecyclePinned(true) => return None,
@@ -268,7 +335,9 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         | A::CloseAllTabs
         | A::ReopenClosedTab
         | A::ReopenClosedAt(_)
-        | A::HistoryTab(_) => 5,
+        | A::HistoryTab(_)
+        | A::HistoryEmpty(_)
+        | A::FolderInMenu(_) => 5,
         A::Unsplit(_) | A::CloseSide(_) => 6,
         A::WindowMinimize | A::WindowMaximize | A::WindowRestore | A::WindowClose => 7,
         A::OpenSettings => 8,
@@ -352,11 +421,26 @@ pub(in crate::workspace) struct SidebarMenu {
 pub(in crate::workspace) struct HistorySubmenu {
     /// The row it hangs off: hovering another row closes or replaces it.
     row: usize,
-    /// The list it shows: the files list fills in when the background read lands.
-    list: HistoryList,
-    items: Vec<SidebarRow>,
+    /// One window holds every column (a level and the folders opened from it), side by side:
+    /// the history list first, then each folder a row of the column before opens.
     popup: crate::popup::Single,
+    levels: Vec<MenuLevel>,
+}
+
+/// One column of [`HistorySubmenu`]: the history list, or a folder's contents.
+struct MenuLevel {
+    kind: LevelKind,
+    items: Vec<SidebarRow>,
     access: Vec<Option<Access>>,
+    /// Its folder is still being read (a network path can take a moment): a gray row says so.
+    loading: bool,
+}
+
+/// What a column lists.
+enum LevelKind {
+    History(HistoryList),
+    /// A folder opened from a row of the column before it.
+    Folder(PathBuf),
 }
 
 /// The second, dimmer text of a menu row: the folder a history entry is in.
@@ -745,10 +829,11 @@ impl Workspace {
                     let rows = this.history_rows(HistoryList::Files, cx);
                     if let Some(menu) = this.menu.as_mut()
                         && let Some(sub) = menu.submenu.as_mut()
-                        && sub.list == HistoryList::Files
+                        && let Some(level) = sub.levels.first_mut()
+                        && matches!(level.kind, LevelKind::History(HistoryList::Files))
                     {
-                        sub.items = rows;
-                        sub.access = menu_access(&sub.items);
+                        level.items = rows;
+                        level.access = menu_access(&level.items);
                     }
                     cx.notify();
                 });
@@ -846,7 +931,7 @@ impl Workspace {
             .menu
             .as_ref()
             .and_then(|m| m.submenu.as_ref())
-            .is_some_and(|s| s.row == ix)
+            .is_some_and(|s| s.row == ix && s.levels.len() == 1)
         {
             return;
         }
@@ -855,13 +940,88 @@ impl Workspace {
         if let Some(menu) = self.menu.as_mut() {
             menu.submenu = Some(HistorySubmenu {
                 row: ix,
-                list,
-                items: rows,
                 popup: crate::popup::Single::new(),
-                access,
+                levels: vec![MenuLevel {
+                    kind: LevelKind::History(list),
+                    items: rows,
+                    access,
+                    loading: false,
+                }],
             });
         }
         cx.notify();
+    }
+
+    /// Opens `path` in a column after `level`, as hovering its row does: the columns past it go,
+    /// and the folder is read in the background (a gray row says so meanwhile).
+    pub(in crate::workspace) fn expand_menu_folder(
+        &mut self,
+        level: usize,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        let Some(sub) = menu.submenu.as_mut() else {
+            return;
+        };
+        if sub.levels.len() > level + 1
+            && matches!(&sub.levels[level + 1].kind, LevelKind::Folder(open) if open == &path)
+        {
+            // Already open, with whatever follows it.
+            sub.levels.truncate(level + 2);
+            cx.notify();
+            return;
+        }
+        // At most four columns: more would run past the screen.
+        if level + 1 >= MAX_MENU_LEVELS {
+            return;
+        }
+        sub.levels.truncate(level + 1);
+        sub.levels.push(MenuLevel {
+            kind: LevelKind::Folder(path.clone()),
+            items: vec![row(t!("history.loading").into_owned().into(), SidebarAction::HistoryEmpty(HistoryList::Files))],
+            access: vec![None],
+            loading: true,
+        });
+        cx.notify();
+        let (tx, rx) = flume::bounded::<Vec<SidebarRow>>(1);
+        crate::explorer::spawn_thread("history-folder", move || {
+            let _ = tx.send(folder_rows(&path));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(rows) = rx.recv_async().await {
+                let _ = this.update(cx, |this, cx| {
+                    let access = menu_access(&rows);
+                    if let Some(level) = this
+                        .menu
+                        .as_mut()
+                        .and_then(|m| m.submenu.as_mut())
+                        .and_then(|s| s.levels.get_mut(level + 1))
+                        && matches!(&level.kind, LevelKind::Folder(open) if open == &path)
+                    {
+                        level.items = rows;
+                        level.access = access;
+                        level.loading = false;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Drops the columns past `len` (pointing at a row that opens nothing closes what is beside
+    /// it), keeping the one it is in.
+    pub(in crate::workspace) fn trim_menu_levels(&mut self, len: usize, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.as_mut()
+            && let Some(sub) = menu.submenu.as_mut()
+            && sub.levels.len() > len
+        {
+            sub.levels.truncate(len);
+            cx.notify();
+        }
     }
 
     /// [`crate::popup::Single::ensure`]'s way back to the submenu.
@@ -877,7 +1037,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The submenu's panel: the list's rows, drawn as the menu's are but without group lines.
+    /// The submenu's panel: the history list, and beside it each folder opened from one of its
+    /// rows, one column a level, drawn as the menu's rows are but without group lines.
     fn history_submenu_panel(
         &mut self,
         max_h: Pixels,
@@ -887,81 +1048,133 @@ impl Workspace {
         let menu = self.menu.as_ref()?;
         let sub = menu.submenu.as_ref()?;
         let owner = sub.popup.owner();
-        let actions: Vec<SidebarAction> = sub
-            .items
-            .iter()
-            .map(|(_, action)| action.clone())
-            .collect();
-        let icons = self.history_row_icons(&actions, window, cx);
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(sub.items.len());
-        for (ix, (label, action)) in sub.items.iter().enumerate() {
-            let action = action.clone();
-            let enabled = self.menu_row_enabled(&action);
-            // The file's or folder's own icon, as the file list has one on each row.
-            let shell_icon = icons.get(ix).cloned().flatten();
-            // The full path under the pointer, as the mod's tooltip has it.
-            let row_path = match &action {
-                SidebarAction::HistoryTab(path) | SidebarAction::OpenFile(path) => {
-                    Some(path.display().to_string())
-                }
-                _ => None,
-            };
-            let glyph = if shell_icon.is_some() {
-                None
-            } else {
-                menu_glyph(&action)
-            };
-            rows.push(
-                div()
-                    .id(("history-submenu-item", ix))
-                    .a11y_menu_item(label.clone(), enabled, false, false)
-                    .h(theme::h_ctl_sm() + theme::s_4())
-                    .mx(theme::s_4())
-                    .px(theme::s_8())
-                    .flex()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .rounded(theme::r_8())
-                    .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme::wash())))
-                    .child(
-                        div()
-                            .size(theme::icon())
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .children(
-                                shell_icon.map(|icon| img(icon.shown()).size(theme::icon())),
-                            )
-                            .children(glyph.map(|glyph| {
+        let mut columns: Vec<AnyElement> = Vec::with_capacity(sub.levels.len());
+        for (level_ix, level) in sub.levels.iter().enumerate() {
+            let actions: Vec<SidebarAction> = level
+                .items
+                .iter()
+                .map(|(_, action)| action.clone())
+                .collect();
+            let icons = self.history_row_icons(&actions, window, cx);
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(level.items.len());
+            for (ix, (label, action)) in level.items.iter().enumerate() {
+                let action = action.clone();
+                let enabled = self.menu_row_enabled(&action);
+                // The file's or folder's own icon, as the file list has one on each row.
+                let shell_icon = icons.get(ix).cloned().flatten();
+                // The full path under the pointer, as the mod's tooltip has it.
+                let row_path = match &action {
+                    SidebarAction::HistoryTab(path)
+                    | SidebarAction::OpenFile(path)
+                    | SidebarAction::FolderInMenu(path) => Some(path.display().to_string()),
+                    _ => None,
+                };
+                // A folder row opens the column beside this one.
+                let opens = matches!(action, SidebarAction::FolderInMenu(_));
+                let glyph = if shell_icon.is_some() {
+                    None
+                } else {
+                    menu_glyph(&action)
+                };
+                rows.push(
+                    div()
+                        .id(("history-submenu-item", level_ix * 1000 + ix))
+                        .a11y_menu_item(label.clone(), enabled, false, opens)
+                        .h(theme::h_ctl_sm() + theme::s_4())
+                        .mx(theme::s_4())
+                        .px(theme::s_8())
+                        .flex()
+                        .items_center()
+                        .gap(theme::s_8())
+                        .rounded(theme::r_8())
+                        .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme::wash())))
+                        .child(
+                            div()
+                                .size(theme::icon())
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .children(
+                                    shell_icon.map(|icon| img(icon.shown()).size(theme::icon())),
+                                )
+                                .children(glyph.map(|glyph| {
+                                    svg()
+                                        .path(glyph.path())
+                                        .size(theme::icon())
+                                        .text_color(theme::text_muted())
+                                })),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .when(opens, |d| {
+                            d.child(
                                 svg()
-                                    .path(glyph.path())
-                                    .size(theme::icon())
-                                    .text_color(theme::text_muted())
-                            })),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                    .when_some(row_path, |d, path| {
-                        d.tooltip(crate::workspace::tooltip(path))
-                    })
-                    .on_click(crate::popup::listener_in(
-                        owner,
-                        cx,
-                        move |this, e: &ClickEvent, window, cx| {
-                            this.drop_stale_menu();
-                            if this.menu.is_some() && enabled {
-                                // Shift shows the file in its folder, as the mod's rows do.
-                                let run = match &action {
-                                    SidebarAction::OpenFile(path) if e.modifiers().shift => {
-                                        SidebarAction::RevealFile(path.clone())
+                                    .path(Icon::ChevronRight.path())
+                                    .size(theme::icon_sm())
+                                    .flex_none()
+                                    .text_color(theme::text_subtle()),
+                            )
+                        })
+                        .when_some(row_path, |d, path| {
+                            d.tooltip(crate::workspace::tooltip(path))
+                        })
+                        // Pointing at a folder opens it in the column beside this one; pointing
+                        // at anything else takes the columns past this one away, so moving off a
+                        // list closes what it opened.
+                        .on_hover(crate::popup::listener_in(
+                            owner,
+                            cx,
+                            move |this, hovered: &bool, _, cx| {
+                                if !*hovered {
+                                    return;
+                                }
+                                match &action {
+                                    SidebarAction::HistoryTab(path)
+                                    | SidebarAction::FolderInMenu(path) => {
+                                        this.expand_menu_folder(level_ix, path.clone(), cx)
                                     }
-                                    _ => action.clone(),
-                                };
-                                this.run_sidebar_action(run, window, cx);
-                            }
-                            cx.notify();
-                        },
-                    ))
+                                    _ => this.trim_menu_levels(level_ix + 1, cx),
+                                }
+                            },
+                        ))
+                        .on_click(crate::popup::listener_in(
+                            owner,
+                            cx,
+                            move |this, e: &ClickEvent, window, cx| {
+                                this.drop_stale_menu();
+                                if this.menu.is_some() && enabled {
+                                    match &action {
+                                        // A folder opens beside its column, as its hover does.
+                                        SidebarAction::FolderInMenu(path) => {
+                                            this.expand_menu_folder(level_ix, path.clone(), cx)
+                                        }
+                                        // Shift shows the file in its folder, as the mod's rows do.
+                                        SidebarAction::OpenFile(path) if e.modifiers().shift => {
+                                            this.run_sidebar_action(
+                                                SidebarAction::RevealFile(path.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        _ => {
+                                            this.run_sidebar_action(action.clone(), window, cx)
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            },
+                        ))
+                        .into_any_element(),
+                );
+            }
+            columns.push(
+                div()
+                    .w(crate::theme::scaled_px(220.))
+                    .flex_none()
+                    .max_h(max_h)
+                    .overflow_y_scroll()
+                    .py(theme::s_4())
+                    .children(rows)
                     .into_any_element(),
             );
         }
@@ -970,16 +1183,15 @@ impl Workspace {
                 .id("history-submenu")
                 .role(gpui::Role::Menu)
                 .occlude()
-                .min_w(crate::theme::scaled_px(220.))
+                .flex()
+                .flex_row()
                 .max_h(max_h)
-                .overflow_y_scroll()
-                .py(theme::s_4())
                 .rounded(theme::r_12())
                 .bg(theme::overlay())
                 .shadow(theme::elev_menu())
                 .ui_font()
                 .text_size(theme::fs_14())
-                .children(rows)
+                .children(columns)
                 .into_any_element(),
         )
     }

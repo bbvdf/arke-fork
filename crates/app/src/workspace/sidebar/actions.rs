@@ -132,6 +132,9 @@ impl Workspace {
             SidebarAction::Layout(layout) => self.run_layout_action(layout, window, cx),
             SidebarAction::ToggleFollow(on) => self.set_follow(!on, cx),
             SidebarAction::History(_) => {}
+            // The rows that only say something, and the folders the columns open on hover: their
+            // rows run in the menu itself (`sidebar/menu.rs`).
+            SidebarAction::HistoryEmpty(_) | SidebarAction::FolderInMenu(_) => {}
             SidebarAction::ClearTabHistory => {
                 self.recent_tabs.clear();
                 self.closed.clear();
