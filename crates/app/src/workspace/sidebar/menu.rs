@@ -12,6 +12,7 @@ use rust_i18n::t;
 
 use super::tree::place_default_name;
 use super::{HistoryList, SidebarAction, SidebarRow, row};
+use crate::workspace::TooltipBelowExt as _;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::explorer::{
@@ -592,7 +593,7 @@ impl Workspace {
 
     /// The history button's menu (`title_bar.rs`): the closed tabs and the files opened most
     /// recently, each one level down in place of this menu, as "Show hidden items ›" is.
-    pub(in crate::workspace) fn open_history_menu(
+    pub(in crate::workspace) fn open_recent_menu(
         &mut self,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
@@ -675,7 +676,9 @@ impl Workspace {
     }
 
     /// The title row's history button: it opens the menu under the pointer.
-    pub(super) fn history_button(ws: gpui::WeakEntity<Self>) -> gpui::Stateful<gpui::Div> {
+    pub(in crate::workspace) fn history_button(
+        ws: gpui::WeakEntity<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         crate::components::IconButton::new(
             "open-history",
             Icon::History,
@@ -686,7 +689,7 @@ impl Workspace {
         .into_div()
         .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             let at = window.mouse_position();
-            let _ = ws.update(cx, |this, cx| this.open_history_menu(at, cx));
+            let _ = ws.update(cx, |this, cx| this.open_recent_menu(at, cx));
         })
         .tooltip_below(t!("history.title").into_owned())
     }

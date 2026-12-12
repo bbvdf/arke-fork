@@ -69,17 +69,6 @@ pub(super) enum HistoryList {
     Back,
 }
 
-/// The row of a closed tab in the history menu: the folder it showed, or its page's name.
-impl tabs::ClosedTab {
-    pub(in crate::workspace) fn menu_title(&self) -> String {
-        use rust_i18n::t;
-        match self.page_name() {
-            Some(page) => page,
-            None => self.first_folder_name(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SidebarAction {
     OpenInNewTab(PathBuf),

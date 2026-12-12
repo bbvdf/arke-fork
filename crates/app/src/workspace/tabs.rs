@@ -40,6 +40,12 @@ impl ClosedTab {
         }
     }
 
+    /// The row of the history menu: the page's name, or the folder its first pane showed.
+    pub(in crate::workspace) fn menu_title(&self) -> String {
+        self.page_name()
+            .unwrap_or_else(|| self.first_folder_name())
+    }
+
     /// The name of the folder its first pane showed: the history menu's row for a folder tab.
     pub(super) fn first_folder_name(&self) -> String {
         self.paths
