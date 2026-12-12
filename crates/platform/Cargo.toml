@@ -124,6 +124,8 @@ features = [
     "Win32_System_SystemServices",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
+    # The programs running with a window, for the history menu (ToolHelp process walk)
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_SystemInformation",
     "Win32_System_Variant",
     # Drive types (DRIVE_REMOTE, DRIVE_REMOVABLE) for the Send to menu's drives
