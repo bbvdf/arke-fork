@@ -95,7 +95,8 @@ const fn menu_glyph(action: &SidebarAction) -> Option<Icon> {
         A::OpenCommandPalette => Icon::Bolt,
         A::TabsToSide => Icon::TabsSide,
         A::ReopenClosedTab | A::RestoreAllRecycled => Icon::Restore,
-        A::ReopenClosedAt(_) | A::History(_) | A::HistoryTab(_) => Icon::History,
+        A::HistoryTab(_) => Icon::Folder,
+        A::ReopenClosedAt(_) | A::History(_) => Icon::History,
         A::Unsplit(_) => Icon::Split,
         A::ShelfToHere { is_move: false } => Icon::Copy,
         A::ShelfToHere { is_move: true } => Icon::Cut,
@@ -331,6 +332,10 @@ fn menu_detail(action: &SidebarAction) -> Option<SharedString> {
         }
         // The lists the history button opens in place of its menu.
         SidebarAction::History(HistoryList::Tabs | HistoryList::Files) => Some("›".into()),
+        // Where a history tab or file is, as the mod's tooltip shows its full path.
+        SidebarAction::HistoryTab(path) | SidebarAction::OpenFile(path) => {
+            path.parent().map(|dir| dir.display().to_string().into())
+        }
         _ => None,
     }
 }
@@ -709,10 +714,9 @@ impl Workspace {
             let s = &store.read(cx).settings;
             (s.history_tabs_max, s.history_files_max, s.recent.clone())
         };
-        let mut rows = vec![row(
-            t!("history.back"),
-            SidebarAction::History(HistoryList::Back),
-        )];
+        // No row back: the history menu is used like the Explorer History Menu mod's, whose
+        // lists have no "back" either; closing and reopening the button gets the other list.
+        let mut rows: Vec<SidebarRow> = Vec::new();
         match list {
             // The tabs opened most recently, those still open too (the Explorer History Menu
             // mod records them the same way): the tads still open come after, so the list is
