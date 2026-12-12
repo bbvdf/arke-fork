@@ -647,7 +647,9 @@ impl Workspace {
         let mut this = Self {
             closed: Vec::new(),
             history_files: None,
-            recent_tabs: Vec::new(),
+            recent_tabs: crate::settings::SettingsStore::try_global(cx)
+                .map(|s| s.read(cx).settings.recent_tabs.clone())
+                .unwrap_or_default(),
             services,
             tabs: Vec::new(),
             active: 0,

@@ -433,8 +433,13 @@ impl Workspace {
             self.recent_tabs.remove(ix);
         }
         self.recent_tabs.insert(0, path);
-        let max = SettingsStore::global(cx).read(cx).settings.history_tabs_max;
-        self.recent_tabs.truncate(max.max(1));
+        let max = SettingsStore::global(cx).read(cx).settings.history_tabs_max.max(1);
+        self.recent_tabs.truncate(max);
+        // Kept across restarts, as the Explorer History Menu mod keeps its tab history.
+        let kept = self.recent_tabs.clone();
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(|st| st.recent_tabs = kept, cx);
+        });
     }
 
     /// Reopens the most recently closed tab at its old index, with both panes if it was split.

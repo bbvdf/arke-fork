@@ -864,6 +864,9 @@ pub(crate) struct Settings {
     pub(crate) history_tabs_max: usize,
     /// How many recent files the history button lists.
     pub(crate) history_files_max: usize,
+    /// The folders of the tabs opened most recently, newest first, across restarts: the
+    /// history button's tabs.
+    pub(crate) recent_tabs: Vec<std::path::PathBuf>,
     /// What Ctrl+T does (#90).
     pub(crate) new_tab: NewTabAction,
     /// What closing the last tab does (#253, #255).
@@ -1202,6 +1205,7 @@ impl Default for Settings {
             one_tab_per_folder: true,
             history_tabs_max: 20,
             history_files_max: 12,
+            recent_tabs: Vec::new(),
             new_tab: NewTabAction::default(),
             last_tab: LastTabAction::default(),
             density: Density::default(),
