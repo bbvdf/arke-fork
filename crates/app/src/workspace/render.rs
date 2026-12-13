@@ -35,10 +35,16 @@ impl Render for Workspace {
         // takes the pointer, so a tooltip shown as it opened would never go).
         note_menu_open(
             window,
-            self.menu.is_some() || self.folder_menu.is_some() || self.edit.is_some(),
+            self.menu.is_some()
+                || self.folder_menu.is_some()
+                || self.file_preview.is_some()
+                || self.edit.is_some(),
         );
         let sidebar_menu = self.render_sidebar_menu(window, cx);
         let folder_menu = self.render_folder_menu(window, cx);
+        // The list's hover preview: a window of its own beside the pointer, drawn after the menus
+        // so it sits on top of them too.
+        self.render_file_preview(window, cx);
         // After the menu: one that just closed gives the keyboard back to the sidebar this frame,
         // which has to hold it now, or nothing does (#795).
         {
@@ -255,11 +261,18 @@ impl Render for Workspace {
                 }),
             )
             // Pressing or releasing Ctrl/Shift/Alt during a drag updates the drop action shown on the drag card.
-            .on_modifiers_changed(|_, window, cx| {
-                if cx.has_active_drag() {
-                    window.refresh();
-                }
-            })
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                    if cx.has_active_drag() {
+                        window.refresh();
+                    }
+                    // Shift says whether a preview shows (`file_preview.rs`): it goes the moment
+                    // the setting no longer allows it, and is back on the next move over an item.
+                    if this.file_preview.is_some() && !this.previews_now(event.modifiers.shift, cx) {
+                        this.close_file_preview(cx);
+                    }
+                },
+            ))
             .child(body)
             .child(Self::watch_pointer_exit(cx))
             .children(self.render_split_drop_zone(cx))

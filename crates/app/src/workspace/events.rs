@@ -258,6 +258,13 @@ impl Workspace {
             ExplorerEvent::FolderContentsMenu { path, position } => {
                 self.open_folder_contents_menu(path.clone(), *position, cx);
             }
+            ExplorerEvent::PreviewHover { path, position } => {
+                self.preview_hover(source.entity_id(), path.clone(), *position, window, cx);
+            }
+            ExplorerEvent::PreviewLeft { path } => match path {
+                Some(path) => self.preview_left(path, cx),
+                None => self.preview_scrolled(cx),
+            },
             ExplorerEvent::ToggleCompare => self.toggle_compare(tab_ix, cx),
             ExplorerEvent::SelectDifferences => self.select_differences(tab_ix, cx),
             ExplorerEvent::RemoteChanged(path) => self.reload_remote(path, cx),

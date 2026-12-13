@@ -390,6 +390,8 @@ impl Explorer {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // Its menu opens under the pointer: a preview beside it would sit under it.
+                    this.item_preview_left(ix, cx);
                     this.on_row_right_down(ix, event, window, cx);
                 }),
             )
@@ -400,10 +402,18 @@ impl Explorer {
                 }
                 // Single-click mode: resting on the item selects it (#46).
                 this.on_row_pointer_move(ix, event, window, cx);
+                // Resting on a file shows what it is beside the pointer (`workspace/file_preview.rs`).
+                this.item_preview_hover(ix, event, cx);
             }))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, _| {
-                if !*hovered {
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    // A folder's contents button appears on the frame after the hover is known;
+                    // the row may have been drawn for another item (a folder switch) and the
+                    // pointer may not move again, so that frame is asked for now.
+                    this.on_row_hovered(ix, cx);
+                } else {
                     this.on_row_pointer_left(ix);
+                    this.item_preview_left(ix, cx);
                 }
             }))
             // Released on the item before the window-wide listener exists (a quick tap).
@@ -502,6 +512,72 @@ impl Explorer {
                     position: window.mouse_position(),
                 });
             }))
+    }
+
+    /// The pointer is on item `ix` (a row or a tile): the workspace shows what the file is beside
+    /// the pointer once it has rested (`workspace/file_preview.rs`, the Folder Hover Menu mod's
+    /// preview). Only files: a folder's row holds the contents menu's button, and a box beside it
+    /// would sit in the way of the column it opens. Nothing is said while the item is pressed or
+    /// dragged, renamed, under its own menu, or among search results (whose hits are elsewhere).
+    fn item_preview_hover(
+        &mut self,
+        ix: usize,
+        event: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button.is_some()
+            || cx.has_active_drag()
+            || self.search.mode
+            || self.renaming.is_some()
+            || self.context_menu.open.is_some()
+        {
+            return;
+        }
+        let Some(view) = self.view() else { return };
+        let Some(dir) = self.current_path() else {
+            return;
+        };
+        let Some(entry) = view.get(ix) else { return };
+        if entry.is_dir_like() {
+            return;
+        }
+        cx.emit(ExplorerEvent::PreviewHover {
+            path: dir.join(&*entry.name),
+            position: event.position,
+        });
+    }
+
+    /// The pointer left item `ix`: its preview, or the rest waiting for it, goes. The file is
+    /// named so a leave that arrives after the pointer already went to another item leaves that
+    /// one's preview alone.
+    fn item_preview_left(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.view() else { return };
+        let Some(dir) = self.current_path() else {
+            return;
+        };
+        let Some(entry) = view.get(ix) else { return };
+        if entry.is_dir_like() {
+            return;
+        }
+        cx.emit(ExplorerEvent::PreviewLeft {
+            path: Some(dir.join(&*entry.name)),
+        });
+    }
+
+    /// The pointer came onto item `ix`: a folder's contents button is drawn on hover
+    /// (`group_hover`), and the hover is known only after the frame that hit it. The row may have
+    /// been drawn for another item (a folder switch reuses it) while the pointer hasn't moved, so
+    /// the frame that shows the button is asked for here rather than when an icon, a preview or
+    /// the pointer catches up. Hover changes come once per change, so this is one frame per row
+    /// entered, never one per move.
+    fn on_row_hovered(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let folder = self
+            .view()
+            .and_then(|view| view.get(ix).map(|entry| entry.is_dir_like()))
+            .unwrap_or(false);
+        if folder {
+            cx.notify();
+        }
     }
 
     /// A row's Name column: checkbox, tree lead, icon and name, as wide as the header's Name
@@ -1021,7 +1097,8 @@ impl Explorer {
         .map(sideways_is_not_down)
         .pt(theme::s_4())
         .flex_1();
-        self.with_scrollbar(list, &self.scroll)
+        let list = self.with_scrollbar(list, &self.scroll);
+        Self::listing_with_preview(list, cx)
     }
 
     /// Details list (also the last column of the column view); when grouped, headers and items are
@@ -1048,7 +1125,26 @@ impl Explorer {
         .pl(theme::list_inset())
         .pr(theme::s_8() + layout::list_gutter())
         .flex_1();
-        self.with_scrollbars(list, &self.scroll)
+        let list = self.with_scrollbars(list, &self.scroll);
+        Self::listing_with_preview(list, cx)
+    }
+
+    /// A list with the preview's ear: the rows it was drawn beside move when it scrolls, so a
+    /// wheel over it takes the preview away (`workspace/file_preview.rs`). Nothing showing or
+    /// waiting costs nothing there. The wrapper is the list's own sizing, so the frame is the
+    /// same.
+    fn listing_with_preview(list: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .on_scroll(cx.listener(|_this, _: &gpui::ScrollEvent, _, cx| {
+                cx.emit(ExplorerEvent::PreviewLeft { path: None });
+            }))
+            .child(list)
+            .into_any_element()
     }
 
     /// [`Self::with_scrollbar`] for Details rows and search results: columns wider than the pane

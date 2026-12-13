@@ -5,7 +5,7 @@
 //! rests on its row, a file closes the columns past its own and shows what it is in a preview
 //! beside it, the ancestors of the open column stay lit, and pressing a row opens the folder.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui::{
     AnimationExt as _, AnyElement, App, Bounds, Context, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, SharedString, Window, div, img, prelude::*, svg,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Window, div, img, prelude::*, svg,
 };
 use rust_i18n::t;
 
@@ -172,7 +172,7 @@ fn shows_hidden(mode: u8, main_list: bool) -> bool {
 /// [`folder_menu_preview_shift`](crate::settings::Settings::folder_menu_preview_shift) says
 /// whether Shift must be held. Off (the default), a rest shows the preview and Shift hides it;
 /// on, Shift must be held. With the master switch off no file is ever read for a preview.
-fn previews_on(preview: bool, require_shift: bool, shift: bool) -> bool {
+pub(in crate::workspace) fn previews_on(preview: bool, require_shift: bool, shift: bool) -> bool {
     preview && (require_shift == shift)
 }
 
@@ -290,6 +290,10 @@ pub(super) struct FolderLevel {
     /// Each row's place in this popup's window as last drawn (logical pixels), for the column
     /// that hangs beside it and for the preview. Scrolling moves them; the popup follows them.
     rows: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+    /// Where this column's window was on the screen as last drawn (logical pixels): a row's
+    /// Windows menu opens at the pointer, which this turns into the screen point the list's
+    /// window takes.
+    screen_origin: Rc<Cell<Option<Point<Pixels>>>>,
     /// Numbers this level's reads: an answer from one before the last is dropped.
     read: u64,
 }
@@ -673,6 +677,31 @@ impl Workspace {
         }
     }
 
+    /// A right press on a row is this row's: it is taken here, and what the row was about to
+    /// open or show stops waiting, so no column or preview comes up under the menu.
+    fn folder_menu_right_down(&mut self, level: usize, ix: usize, cx: &mut Context<Self>) {
+        self.folder_menu_hover_cancel(level, ix, cx);
+    }
+
+    /// The right button came up on a row: the folder menu closes and the row's own Windows menu
+    /// opens at the pointer for its path, in the window that shows the list.
+    fn folder_menu_right_up(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        screen: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The columns and the preview go first: the menu is the list's, and a column left over
+        // the pointer would sit on the menu's rows.
+        self.close_folder_menu(window, cx);
+        let view = self.active_view().clone();
+        let _ = view.update_in(cx, |explorer, window, cx| {
+            explorer.open_shell_context_menu(path, is_dir, screen, window, cx);
+        });
+    }
+
     /// The menu's rows run in it: closes it (a press beside it, Esc, the window going away), and
     /// gives the keyboard back to where it was.
     fn close_folder_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -717,94 +746,7 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let info = menu_settings(cx).preview_info;
         let preview = self.folder_menu.as_ref()?.preview.as_ref()?;
-        let pad = crate::theme::scaled_px(PREVIEW_PAD);
-        let inner_w = crate::theme::scaled_px(PREVIEW_INNER_W);
-        let (body, footer): (AnyElement, String) = match &preview.content {
-            PreviewContent::Loading => (
-                div()
-                    .py(pad)
-                    .max_w(inner_w)
-                    .text_color(theme::text_muted())
-                    .child(t!("history.loading").into_owned())
-                    .into_any_element(),
-                String::new(),
-            ),
-            PreviewContent::Image {
-                image,
-                size,
-                bytes,
-            } => {
-                let bounds = image.size(0);
-                let side = |value: gpui::DevicePixels| crate::theme::scaled_px(value.0 as f32);
-                (
-                    div()
-                        .py(pad)
-                        .max_w(inner_w)
-                        .child(img(image.clone()).w(side(bounds.width)).h(side(bounds.height)))
-                        .into_any_element(),
-                    info.then(|| format!("{} × {} · {}", size.0, size.1, human_size(*bytes)))
-                        .unwrap_or_default(),
-                )
-            }
-            PreviewContent::Text {
-                lines,
-                encoding,
-                bytes,
-            } => (
-                div()
-                    .py(pad)
-                    .max_w(inner_w)
-                    .flex()
-                    .flex_col()
-                    .children(lines.iter().map(|line| {
-                        div()
-                            .h(crate::theme::scaled_px(PREVIEW_TEXT_LINE_H))
-                            .text_size(crate::theme::scaled_px(PREVIEW_TEXT_SIZE))
-                            .font_family("Consolas")
-                            .truncate()
-                            .child(line.clone())
-                    }))
-                    .into_any_element(),
-                info.then(|| format!("{} · {}", human_size(*bytes), encoding))
-                    .unwrap_or_default(),
-            ),
-            PreviewContent::Info { bytes } => (
-                div()
-                    .py(pad)
-                    .max_w(inner_w)
-                    .child(preview.path.display().to_string())
-                    .into_any_element(),
-                info.then(|| human_size(*bytes)).unwrap_or_default(),
-            ),
-        };
-        Some(
-            div()
-                .id("folder-preview")
-                .occlude()
-                .flex()
-                .flex_col()
-                .max_w(crate::theme::scaled_px(PREVIEW_MAX_W))
-                // The box's width counts both paddings, as the mod's `previewMaxWidth` does.
-                .px(pad)
-                .rounded(crate::theme::scaled_px(8.))
-                .bg(theme::overlay())
-                .shadow(theme::elev_menu())
-                .ui_font()
-                .text_size(theme::fs_14())
-                .child(body)
-                .when(!footer.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .h(crate::theme::scaled_px(PREVIEW_FOOTER_H))
-                            .flex()
-                            .items_center()
-                            .text_size(crate::theme::scaled_px(PREVIEW_TEXT_SIZE))
-                            .text_color(theme::text_muted())
-                            .child(footer),
-                    )
-                })
-                .into_any_element(),
-        )
+        Some(preview_body(&preview.path, &preview.content, info))
     }
 
     /// The preview's window went away: forget it, and only it. The columns it hangs beside stay.
@@ -1242,6 +1184,7 @@ impl Workspace {
             .collect();
         let icons = self.history_row_icons(&actions, window, cx);
         let rows_cell = Rc::clone(&level_data.rows);
+        let screen_cell = Rc::clone(&level_data.screen_origin);
         {
             let mut drawn = rows_cell.borrow_mut();
             if drawn.len() != level_data.items.len() {
@@ -1257,6 +1200,11 @@ impl Workspace {
                 SidebarAction::OpenFile(path) | SidebarAction::FolderInMenu(path) => {
                     Some(path.display().to_string())
                 }
+                _ => None,
+            };
+            let row_menu: Option<(PathBuf, bool)> = match &action {
+                SidebarAction::FolderInMenu(path) => Some((path.clone(), true)),
+                SidebarAction::OpenFile(path) => Some((path.clone(), false)),
                 _ => None,
             };
             let hovers: Option<RowHover> = match &action {
@@ -1277,6 +1225,7 @@ impl Workspace {
             };
             let lit = highlighted == Some((level, ix)) || opened_row == Some(ix);
             let bounds_for_row = Rc::clone(&rows_cell);
+            let screen_for_row = Rc::clone(&screen_cell);
             let row_element = div()
                 .id(("folder-level-item", ix))
                 .a11y_menu_item(
@@ -1441,6 +1390,37 @@ impl Workspace {
                         }
                     }))
                 })
+                .when_some(row_menu, |d, (path, is_dir)| {
+                    let row_screen = Rc::clone(&screen_cell);
+                    // The row's own Windows menu: a right press is taken here (a rest on the
+                    // row stops waiting), and the release opens the path's menu at the
+                    // pointer. Neither reaches the column or the list behind it.
+                    d.on_mouse_down(
+                        MouseButton::Right,
+                        crate::popup::listener_in(owner, cx, move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.folder_menu_right_down(level, ix, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        crate::popup::listener_in(owner, cx, move |this, event: &MouseUpEvent, window, cx| {
+                            cx.stop_propagation();
+                            let Some(origin) = row_screen.get() else {
+                                return;
+                            };
+                            // The pointer in the column's window, on the screen; the list's
+                            // window then takes it in its own.
+                            this.folder_menu_right_up(
+                                path.clone(),
+                                is_dir,
+                                origin + event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                })
                 .when_some(row_path, |d, path| {
                     d.tooltip(crate::workspace::tooltip(path))
                 })
@@ -1449,7 +1429,12 @@ impl Workspace {
                 // The row's own place, for the column that hangs beside it: measured as it is
                 // drawn (scrolling moves it), not counted from the row's number.
                 div()
-                    .on_children_prepainted(move |bounds, _, _| {
+                    .flex()
+                    .flex_col()
+                    .on_children_prepainted(move |bounds, window, _| {
+                        // Where this column is on the screen now: a row's menu opens at the
+                        // pointer's place there, not counted from the list.
+                        screen_for_row.set(Some(window.bounds().origin));
                         if let Some(bounds) = bounds.first() {
                             let mut drawn = bounds_for_row.borrow_mut();
                             if let Some(slot) = drawn.get_mut(ix) {
@@ -1496,8 +1481,97 @@ impl Workspace {
     }
 }
 
+pub(in crate::workspace) fn preview_body(path: &Path, content: &PreviewContent, info: bool) -> AnyElement {
+    let pad = crate::theme::scaled_px(PREVIEW_PAD);
+    let inner_w = crate::theme::scaled_px(PREVIEW_INNER_W);
+    let (body, footer): (AnyElement, String) = match content {
+        PreviewContent::Loading => (
+            div()
+                .py(pad)
+                .max_w(inner_w)
+                .text_color(theme::text_muted())
+                .child(t!("history.loading").into_owned())
+                .into_any_element(),
+            String::new(),
+        ),
+        PreviewContent::Image {
+            image,
+            size,
+            bytes,
+        } => {
+            let bounds = image.size(0);
+            let side = |value: gpui::DevicePixels| crate::theme::scaled_px(value.0 as f32);
+            (
+                div()
+                    .py(pad)
+                    .max_w(inner_w)
+                    .child(img(image.clone()).w(side(bounds.width)).h(side(bounds.height)))
+                    .into_any_element(),
+                info.then(|| format!("{} × {} · {}", size.0, size.1, human_size(*bytes)))
+                    .unwrap_or_default(),
+            )
+        }
+        PreviewContent::Text {
+            lines,
+            encoding,
+            bytes,
+        } => (
+            div()
+                .py(pad)
+                .max_w(inner_w)
+                .flex()
+                .flex_col()
+                .children(lines.iter().map(|line| {
+                    div()
+                        .h(crate::theme::scaled_px(PREVIEW_TEXT_LINE_H))
+                        .text_size(crate::theme::scaled_px(PREVIEW_TEXT_SIZE))
+                        .font_family("Consolas")
+                        .truncate()
+                        .child(line.clone())
+                }))
+                .into_any_element(),
+            info.then(|| format!("{} · {}", human_size(*bytes), encoding))
+                .unwrap_or_default(),
+        ),
+        PreviewContent::Info { bytes } => (
+            div()
+                .py(pad)
+                .max_w(inner_w)
+                .child(path.display().to_string())
+                .into_any_element(),
+            info.then(|| human_size(*bytes)).unwrap_or_default(),
+        ),
+    };
+    div()
+        .id("folder-preview")
+        .occlude()
+        .flex()
+        .flex_col()
+        .max_w(crate::theme::scaled_px(PREVIEW_MAX_W))
+        // The box's width counts both paddings, as the mod's `previewMaxWidth` does.
+        .px(pad)
+        .rounded(crate::theme::scaled_px(8.))
+        .bg(theme::overlay())
+        .shadow(theme::elev_menu())
+        .ui_font()
+        .text_size(theme::fs_14())
+        .child(body)
+        .when(!footer.is_empty(), |d| {
+            d.child(
+                div()
+                    .h(crate::theme::scaled_px(PREVIEW_FOOTER_H))
+                    .flex()
+                    .items_center()
+                    .text_size(crate::theme::scaled_px(PREVIEW_TEXT_SIZE))
+                    .text_color(theme::text_muted())
+                    .child(footer),
+            )
+        })
+        .into_any_element()
+}
+
 /// What a preview's read found, handed back from its thread.
-enum PreviewRead {
+pub(in crate::workspace) enum PreviewRead {
     Image {
         rgba: image::RgbaImage,
         size: (u32, u32),
@@ -1516,7 +1590,7 @@ enum PreviewRead {
 /// Reads what the preview shows of `path`: the picture brought into [`PREVIEW_MAX_W`] by
 /// [`PREVIEW_MAX_H`] (Windows' thumbnail when the decoder can't read it), the first lines of a
 /// text, or nothing but the size. Background thread.
-fn read_preview(path: &Path) -> PreviewRead {
+pub(in crate::workspace) fn read_preview(path: &Path) -> PreviewRead {
     let bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
     let ext = extension(path);
     if PREVIEW_IMAGE_TYPES.contains(&ext.as_str()) {
@@ -1656,7 +1730,7 @@ struct FolderPreview {
 }
 
 /// What a row's preview shows.
-enum PreviewContent {
+pub(in crate::workspace) enum PreviewContent {
     Loading,
     Image {
         image: Arc<gpui::RenderImage>,
@@ -1675,7 +1749,7 @@ enum PreviewContent {
 }
 
 /// What a preview's read found, as the panel draws it.
-fn preview_content(read: PreviewRead) -> PreviewContent {
+pub(in crate::workspace) fn preview_content(read: PreviewRead) -> PreviewContent {
     match read {
         PreviewRead::Image { rgba, size, bytes } => PreviewContent::Image {
             image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(rgba)])),
@@ -1706,6 +1780,7 @@ fn loading_level(path: PathBuf) -> FolderLevel {
         popup: crate::popup::Single::new(),
         opened_row: None,
         rows: Rc::new(RefCell::new(vec![None])),
+        screen_origin: Rc::new(Cell::new(None)),
         read: 0,
     }
 }

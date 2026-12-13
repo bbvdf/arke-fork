@@ -454,6 +454,7 @@ pub(in crate::workspace) struct SidebarMenu {
     tabs: Vec<u64>,
     /// The window it is drawn in (`popup.rs`).
     popup: crate::popup::Single,
+    group: crate::popup::Group,
     /// The keys while it is open: its element in the window takes the keyboard when it is first
     /// drawn, so the arrow keys, Enter and Esc work and a screen reader is in the menu (#795).
     focus: gpui::FocusHandle,
@@ -775,6 +776,7 @@ impl Workspace {
             cues,
             row_bounds: Rc::new(RefCell::new(vec![None; items.len()])),
             history_read: 0,
+            group: crate::popup::Group::default(),
             items,
             tabs,
             popup: crate::popup::Single::new(),
@@ -1126,6 +1128,7 @@ impl Workspace {
         if let Some(menu) = self.menu.as_mut()
             && menu.submenu.take().is_some()
         {
+            menu.group.refresh(cx);
             cx.notify();
         }
     }
@@ -1677,6 +1680,10 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // A miss in the list must never run a command in its parent (e.g. Clear).
+        if self.menu.as_ref().is_some_and(|menu| menu.submenu.is_some()) {
+            return;
+        }
         // One row has a key (`assign_access`); a row that can't run now doesn't answer to it.
         let hit = self.menu.as_ref().and_then(|menu| {
             menu.access.iter().enumerate().find_map(|(ix, access)| {
@@ -1700,7 +1707,11 @@ impl Workspace {
         let Some(menu) = self.menu.as_ref().filter(|_| crate::a11y::active()) else {
             return Vec::new();
         };
-        menu.items
+        let (items, access, highlighted) = match &menu.submenu {
+            Some(sub) => (&sub.items, &sub.access, sub.highlighted),
+            None => (&menu.items, &menu.access, menu.highlighted),
+        };
+        items
             .iter()
             .enumerate()
             .map(|(ix, (label, action))| {
@@ -1711,13 +1722,13 @@ impl Workspace {
                         label.clone(),
                         self.menu_row_enabled(action),
                         checked,
-                        menu.highlighted == Some(ix),
+                        highlighted == Some(ix),
                     )
                     .when_some(
                         self.menu_shortcut(action, cx),
                         gpui::StatefulInteractiveElement::aria_keyshortcuts,
                     )
-                    .when_some(menu.access.get(ix).copied().flatten(), |d, access| {
+                    .when_some(access.get(ix).copied().flatten(), |d, access| {
                         gpui::StatefulInteractiveElement::aria_access_key(
                             d,
                             access_key_text(access),
@@ -1741,7 +1752,8 @@ impl Workspace {
         {
             let menu = self.menu.as_mut()?;
             let at = crate::popup::to_screen(window, menu.position);
-            menu.popup.ensure(
+            menu.popup.ensure_in(
+                &menu.group,
                 || crate::popup::Anchor::At(at.0, at.1),
                 |this: &mut Self| this.menu.as_mut().map(|m| &mut m.popup),
                 Self::sidebar_menu_panel,
@@ -1765,7 +1777,8 @@ impl Workspace {
             && let Some(menu) = self.menu.as_mut()
             && let Some(sub) = menu.submenu.as_mut()
         {
-            sub.popup.ensure(
+            sub.popup.ensure_in(
+                &menu.group,
                 || crate::popup::Anchor::Beside {
                     parent,
                     row: Rc::new(move || row_bounds.borrow().get(row.get()).copied().flatten()),
@@ -1952,7 +1965,7 @@ impl Workspace {
                 SidebarAction::HistoryJump { .. } | SidebarAction::TimelineStep { .. }
             );
             // A history row opens its list beside the menu, as "Show hidden items ›" opens its
-            // list in place: the last field tells a screen reader which rows have one.
+            // list in place. Both use a trailing chevron.
             let opens_list = matches!(
                 action,
                 SidebarAction::History(HistoryList::Tabs | HistoryList::Files)
@@ -2010,6 +2023,8 @@ impl Workspace {
                 // The row's own place, for the history list beside it: measured as it is drawn
                 // (the menu's shadow and padding included), not counted from its number.
                 div()
+                    .flex()
+                    .flex_col()
                     .on_children_prepainted({
                         let bounds = Rc::clone(&menu.row_bounds);
                         move |painted, _, _| {
@@ -2147,6 +2162,11 @@ impl Workspace {
                 .text_size(theme::fs_14())
                 .text_color(theme::text())
                 .children(rows)
+                .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
+                    if let Some(menu) = &this.menu && menu.submenu.is_some() {
+                        menu.group.refresh(cx);
+                    }
+                }))
                 // Like the list's context menu: fades in, again for each new menu.
                 .with_animation(
                     gpui::ElementId::Name(format!("sidebar-menu-{:?}", menu.position).into()),

@@ -32,6 +32,7 @@ mod dialogs;
 mod drag_watch;
 mod edit_layout;
 mod events;
+mod file_preview;
 mod follow_rename;
 mod home_page;
 mod look;
@@ -410,6 +411,15 @@ pub(crate) struct Workspace {
     /// The file list's folder contents menu (`sidebar/folder_menu.rs`): a folder row's expand
     /// button opens it. Drawn in a window of its own, which finds it here.
     folder_menu: Option<sidebar::FolderMenu>,
+    /// The file list's hover preview: the item the pointer rests on and the box beside it
+    /// (`file_preview.rs` keeps the rest, the read and the window).
+    file_preview: Option<file_preview::FilePreview>,
+    /// The rest before that preview shows: which file, and the timer that ends it (cleared or
+    /// replaced is off). A move on the same item leaves it running.
+    preview_rest: Option<(PathBuf, gpui::Task<()>)>,
+    /// The file the pointer is on in the list now, and where: a rest that ends shows only while
+    /// the pointer is still there.
+    preview_pointer: Option<(PathBuf, gpui::Point<gpui::Pixels>)>,
     /// Redraws the window when a shell icon a menu row waits for arrives.
     menu_icon_watch: Option<Subscription>,
     /// Where the keyboard was when that menu took it, given back once it closes (#795), and the
@@ -608,6 +618,9 @@ impl Workspace {
         // On window activation, recheck visible network folders once. No polling; watchers cover the rest.
         let activation = cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if !window.is_window_active() {
+                // A window out of front has no pointer resting on an item: its preview goes with
+                // the rest waiting for it.
+                this.close_file_preview(cx);
                 return;
             }
             crate::session::activated(window.window_handle(), cx);
@@ -686,6 +699,9 @@ impl Workspace {
             sidebar,
             menu: None,
             folder_menu: None,
+            file_preview: None,
+            preview_rest: None,
+            preview_pointer: None,
             menu_icon_watch: None,
             menu_return: None,
             split_cue: (None, crate::motion::Cue::default()),

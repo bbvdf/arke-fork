@@ -689,6 +689,17 @@ pub(crate) enum ExplorerEvent {
         path: PathBuf,
         position: gpui::Point<Pixels>,
     },
+    /// The pointer is on a file's row or tile in the list at `position`: the workspace shows what
+    /// the file is beside the pointer once it has rested there (`workspace/file_preview.rs`).
+    /// Folders send nothing: their row has the contents menu's button, and a preview would sit in
+    /// its way.
+    PreviewHover {
+        path: PathBuf,
+        position: gpui::Point<Pixels>,
+    },
+    /// The pointer left that file (`Some`), or the list moved out from under it (`None`: a
+    /// scroll): the workspace takes its preview, or the rest waiting for it, away.
+    PreviewLeft { path: Option<PathBuf> },
     /// Right-click (or Shift+F10) on the pane bar: the workspace shows the menu that arranges it
     /// (`workspace/arrange.rs`), for `item` (`None`: the bar itself) among `shown`, the items of
     /// its segment drawn now; `by_key`: opened from the keyboard.

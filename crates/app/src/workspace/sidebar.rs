@@ -44,7 +44,7 @@ use gpui::px;
 
 mod actions;
 mod favorites;
-mod folder_menu;
+pub(super) mod folder_menu;
 mod layout;
 mod menu;
 mod pin_drag;

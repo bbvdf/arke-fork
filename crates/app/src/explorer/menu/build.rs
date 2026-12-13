@@ -194,6 +194,39 @@ impl Explorer {
         }
     }
 
+    /// Opens the Windows menu for `path` alone, as the folder contents menu's rows do: the items
+    /// "Show more options" holds, in the menu itself, and none of Arke's own commands, so nothing
+    /// it does reads or changes the file list's selection. `screen` is the pointer on the screen,
+    /// in logical pixels (`crate::popup::to_screen`'s units, before the window's own place).
+    pub(crate) fn open_shell_context_menu(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        screen: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = window.bounds().origin;
+        let position = Point::new(screen.x - origin.x, screen.y - origin.y);
+        let mut menu = ContextMenu::new(
+            position,
+            vec![more_options()],
+            cx.focus_handle(),
+            vec![(path, is_dir)],
+        );
+        menu.extended = window.modifiers().shift;
+        menu.shell_slot = Some(0);
+        // The Windows items in the menu itself: there is no "More options" row to open, and no
+        // own commands around them to keep it out of the list's state.
+        menu.expand(0, false);
+        self.request_shell_menu(&mut menu);
+        // The rows that hold the items' place until they are read.
+        menu.refresh_inline();
+        self.release_shell_menu();
+        window.focus(&menu.focus, cx);
+        self.show_menu(menu, window, cx);
+    }
+
     /// A right press on items: makes their menu now, reading the Windows menu while the button
     /// is down, to show on release (`open_context_menu`). Replaces one made before.
     pub(super) fn make_early_menu(&mut self, shift: bool, cx: &mut Context<Self>) {

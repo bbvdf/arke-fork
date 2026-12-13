@@ -410,7 +410,11 @@ impl Sidebar {
                     .collect()
             },
         );
-        let here = if editing { here } else { Self::fitting(here) };
+        let (here, gap) = if editing {
+            (here, theme::s_2())
+        } else {
+            Self::fitting(here)
+        };
         // Where the layout editor finds the group's buttons and the row (`layout/marks.rs`).
         let mark = |item| marks::mark(div(), Mark::Item(item));
         let mut buttons: Vec<AnyElement> = Vec::new();
@@ -457,7 +461,7 @@ impl Sidebar {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(theme::s_2())
+                .gap(gap)
                 // The mark and the space around it drag the window too, as File Explorer's top
                 // left does: a window pushed mostly off the right edge shows only this part
                 // (#1116). Same left edge as the sidebar items below.
@@ -487,19 +491,27 @@ impl Sidebar {
     /// The buttons of the sidebar's top row a narrow sidebar has room for, beside the mark and the
     /// sidebar's own button, which they pushed out over the tabs (#985). The layout editor's goes
     /// first (it is in the menus too), then Refresh (F5), then Forward.
-    fn fitting(mut here: Vec<(crate::layout::Item, bool)>) -> Vec<(crate::layout::Item, bool)> {
+    fn fitting(
+        mut here: Vec<(crate::layout::Item, bool)>,
+    ) -> (Vec<(crate::layout::Item, bool)>, gpui::Pixels) {
         use crate::layout::Item;
-        let mark = theme::s_4() + theme::icon() + theme::s_8() + theme::s_2();
-        let toggle = theme::s_2() + theme::h_ctl() + theme::s_8();
+        let mark = theme::s_4() + theme::icon() + theme::s_8();
+        let toggle = theme::h_ctl() + theme::s_8();
         let room = theme::sidebar_full_width() - theme::s_12() - mark - toggle;
-        let button = theme::h_ctl() + theme::s_2();
+        // Sacrifice spacing before losing Refresh. Keep every target at its normal size.
         for item in [Item::EditLayout, Item::Refresh, Item::Forward] {
-            if button * here.len() as f32 <= room {
+            if theme::h_ctl() * here.len() as f32 <= room {
                 break;
             }
             here.retain(|(i, _)| *i != item);
         }
-        here
+        let spare = room - theme::h_ctl() * here.len() as f32;
+        let gap = if theme::s_2() * (here.len() + 2) as f32 <= spare {
+            theme::s_2()
+        } else {
+            gpui::px(0.)
+        };
+        (here, gap)
     }
 
     /// Back in the sidebar's top row: with Settings or a page with nothing before it open, it
