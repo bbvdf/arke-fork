@@ -213,6 +213,18 @@ impl Workspace {
         self.tab_flash(ix)
     }
 
+    /// Tests: the history menu's tabs, newest first.
+    #[cfg(test)]
+    pub(crate) fn recent_tabs_for_test(&self) -> Vec<PathBuf> {
+        self.recent_tabs.clone()
+    }
+
+    /// Tests: the closed tabs this session can reopen (not kept across restarts).
+    #[cfg(test)]
+    pub(crate) fn closed_tabs_for_test(&self) -> usize {
+        self.closed.len()
+    }
+
     /// The flash serial of tab `ix`, if it is flashing.
     pub(super) fn tab_flash(&self, ix: usize) -> Option<u32> {
         let id = self.tabs.get(ix)?.id;
@@ -390,8 +402,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Records a tab about to close, for Ctrl+Shift+T.
-    pub(super) fn remember_closed(&mut self, ix: usize, cx: &App) {
+    /// Records a tab about to close, for Ctrl+Shift+T and the history menu: its folder moves to
+    /// the front of the tabs history (a close is a use of the folder, as the Explorer History
+    /// Menu mod records it), while the closed tab itself stays this session's only.
+    pub(super) fn remember_closed(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
@@ -411,6 +425,7 @@ impl Workspace {
         if self.closed.len() >= CLOSED_TABS_MAX {
             self.closed.remove(0);
         }
+        let first = paths.first().cloned();
         self.closed.push(ClosedTab {
             page,
             active_pane: tab.active_pane.min(paths.len() - 1),
@@ -421,25 +436,38 @@ impl Workspace {
             paths,
             at: ix,
         });
+        // A close counts as a use of the folder, as the mod records it: it moves to the front.
+        if let Some(path) = first {
+            self.remember_recent_tab(path, cx);
+        }
     }
 
-    /// The history menu's tabs: `path` moves to the front, once only, the newest kept.
-    fn remember_recent_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if let Some(ix) = self
-            .recent_tabs
-            .iter()
-            .position(|p| crate::explorer::same_folder(p, &path))
-        {
-            self.recent_tabs.remove(ix);
-        }
-        self.recent_tabs.insert(0, path);
-        let max = SettingsStore::global(cx).read(cx).settings.history_tabs_max.max(1);
-        self.recent_tabs.truncate(max);
-        // Kept across restarts, as the Explorer History Menu mod keeps its tab history.
-        let kept = self.recent_tabs.clone();
-        SettingsStore::global(cx).update(cx, |s, cx| {
-            s.update(|st| st.recent_tabs = kept, cx);
+    /// The history menu's tabs: `path` moves to the front, once only, the newest kept. A tab
+    /// opened and a tab closed are both recorded, as the mod records them; the store keeps them
+    /// across restarts, and every window shares that list.
+    pub(super) fn remember_recent_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let store = SettingsStore::global(cx);
+        let max = store.read(cx).settings.history_tabs_max.max(1);
+        // The same move in the store's list, not this window's copy of it: another window's
+        // tab must not be dropped by saving over it.
+        store.update(cx, |s, cx| {
+            s.update(
+                |st| {
+                    if let Some(ix) = st
+                        .recent_tabs
+                        .iter()
+                        .position(|p| crate::explorer::same_folder(p, &path))
+                    {
+                        st.recent_tabs.remove(ix);
+                    }
+                    st.recent_tabs.insert(0, path);
+                    st.recent_tabs.truncate(max);
+                },
+                cx,
+            );
         });
+        // Read back what the shared list kept.
+        self.recent_tabs = store.read(cx).settings.recent_tabs.clone();
     }
 
     /// Reopens the most recently closed tab at its old index, with both panes if it was split.

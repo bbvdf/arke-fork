@@ -90,10 +90,10 @@ impl Workspace {
             self.open_menu_level(layout, cx);
             return;
         }
-        // The history menu's lists open in place of the menu they were picked from, as
-        // "Show hidden items ›" does.
+        // The history menu's lists open beside it, in a window of their own, as a Windows
+        // submenu does; the menu stays open on its row.
         if let SidebarAction::History(list) = &action {
-            self.open_history_level(*list, cx);
+            self.open_history_submenu_for(*list, cx);
             return;
         }
         self.menu = None;

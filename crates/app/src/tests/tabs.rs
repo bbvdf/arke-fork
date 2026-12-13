@@ -4604,3 +4604,47 @@ fn new_tabs_go_to_the_end_and_tabs_from_content_follow_their_opener(cx: &mut Tes
     assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), 10);
     assert_eq!(active(&ws, cx), 1);
 }
+
+
+/// The history menu's tabs: opening a tab and closing one are recorded, browsing within a tab
+/// is not, and the closed tabs themselves are this session's only (Ctrl+Shift+T).
+#[gpui::test]
+fn tab_history_records_opens_and_closes_but_not_navigation(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    for dir in [r"C:\a", r"C:\b", r"C:\c"] {
+        fs.insert_many(dir, 1);
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load a", loaded(r"C:\a"));
+    // The tab the window opened on is an open tab for the menu.
+    ws.update(cx, |ws, _| assert_eq!(ws.recent_tabs_for_test(), [p(r"C:\a")]));
+
+    open_tabs(&ws, cx, &[r"C:\b"]);
+    ws.update(cx, |ws, _| {
+        assert_eq!(ws.recent_tabs_for_test(), [p(r"C:\b"), p(r"C:\a")])
+    });
+
+    // Browsing in the tab is not an open: the history stays as it was.
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    view.update(cx, |explorer, cx| {
+        explorer.navigate(p(r"C:\c"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "load c", loaded(r"C:\c"));
+    ws.update(cx, |ws, _| {
+        assert_eq!(
+            ws.recent_tabs_for_test(),
+            [p(r"C:\b"), p(r"C:\a")],
+            "same-tab navigation is not history"
+        )
+    });
+
+    // A close is recorded too: the closed tab's folder goes back to the front. The closed tab
+    // itself is kept for Ctrl+Shift+T, in this window only.
+    ws.update_in(cx, |ws, window, cx| ws.close_tab(0, window, cx));
+    cx.run_until_parked();
+    ws.update(cx, |ws, _| {
+        assert_eq!(ws.recent_tabs_for_test(), [p(r"C:\a"), p(r"C:\b")]);
+        assert_eq!(ws.closed_tabs_for_test(), 1);
+    });
+}

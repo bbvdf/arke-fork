@@ -125,6 +125,7 @@ pub(super) enum GroupId {
     Type,
     Shown,
     Clicking,
+    FolderMenu,
     ViewSort,
     Details,
     Tabs,
@@ -237,6 +238,11 @@ pub(super) static GROUPS: &[GroupDef] = &[
         GroupId::Clicking,
         PageId::Browsing,
         Some("settings.group_clicking"),
+    ),
+    GroupDef::boxed(
+        GroupId::FolderMenu,
+        PageId::Browsing,
+        Some("settings.group_folder_menu"),
     ),
     GroupDef::boxed(
         GroupId::ViewSort,
@@ -798,19 +804,92 @@ pub(super) static ROWS: &[Row] = &[
     )
     .holds(on_off!(preview_pane)),
     Row::new(
-        (P::Browsing, G::Clicking, 90),
+        (P::Browsing, G::FolderMenu, 10),
         "folder-menu-hover",
         "settings.folder_menu_hover",
         files::folder_menu_hover,
     )
+    .words(&["hover", "expand"])
     .holds(on_off!(folder_menu_hover)),
     Row::new(
-        (P::Browsing, G::Clicking, 100),
+        (P::Browsing, G::FolderMenu, 20),
         "folder-menu-preview",
         "settings.folder_menu_preview",
         files::folder_menu_preview,
     )
+    .words(&["preview", "picture", "text"])
     .holds(on_off!(folder_menu_preview)),
+    Row::new(
+        (P::Browsing, G::FolderMenu, 30),
+        "folder-menu-hidden",
+        "settings.folder_menu_hidden",
+        files::folder_menu_hidden,
+    )
+    .words(&["hidden", "show hidden items"])
+    .holds(plain!(folder_menu_hidden, |s| label_of(
+        &files::folder_menu_hidden_options(),
+        &s.folder_menu_hidden
+    ))),
+    Row::new(
+        (P::Browsing, G::FolderMenu, 40),
+        "folder-menu-limit",
+        "settings.folder_menu_limit",
+        files::folder_menu_limit,
+    )
+    .words(&["items", "max", "truncated"])
+    .holds(plain!(folder_menu_limit, |s| label_of(
+        &files::folder_menu_limit_options(),
+        &s.folder_menu_limit
+    ))),
+    Row::new(
+        (P::Browsing, G::FolderMenu, 50),
+        "folder-menu-timeout",
+        "settings.folder_menu_timeout",
+        files::folder_menu_timeout,
+    )
+    .words(&["seconds", "slow", "timeout"])
+    .holds(plain!(folder_menu_timeout, |s| label_of(
+        &files::folder_menu_timeout_options(),
+        &s.folder_menu_timeout
+    ))),
+    Row::new(
+        (P::Browsing, G::FolderMenu, 60),
+        "folder-menu-click",
+        "settings.folder_menu_click",
+        files::folder_menu_click,
+    )
+    .words(&["left click", "middle", "new tab", "open"])
+    .holds(plain!(folder_menu_click, |s| label_of(
+        &files::folder_menu_click_options(),
+        &s.folder_menu_click
+    ))),
+    Row::new(
+        (P::Browsing, G::FolderMenu, 70),
+        "folder-menu-middle",
+        "settings.folder_menu_middle",
+        files::folder_menu_middle,
+    )
+    .words(&["middle click", "new tab", "open"])
+    .holds(plain!(folder_menu_middle, |s| label_of(
+        &files::folder_menu_middle_options(),
+        &s.folder_menu_middle
+    ))),
+    Row::new(
+        (P::Browsing, G::FolderMenu, 80),
+        "folder-menu-preview-shift",
+        "settings.folder_menu_preview_shift",
+        files::folder_menu_preview_shift,
+    )
+    .words(&["shift", "preview"])
+    .holds(on_off!(folder_menu_preview_shift)),
+    Row::new(
+        (P::Browsing, G::FolderMenu, 90),
+        "folder-menu-preview-info",
+        "settings.folder_menu_preview_info",
+        files::folder_menu_preview_info,
+    )
+    .words(&["info", "size", "dimensions", "encoding"])
+    .holds(on_off!(folder_menu_preview_info)),
     Row::new(
         (P::Browsing, G::ViewSort, 10),
         "default-view",
@@ -1517,6 +1596,45 @@ mod tests {
             assert_eq!(by_key(key).group, GroupId::AboutAdvanced, "{key}");
             assert!(!by_key(key).sub, "{key}");
         }
+    }
+
+    /// The folder menu's settings are a group of their own on the Browsing page, one card each,
+    /// the two switches that turn its hovering and previewing on lead it, and changing one marks
+    /// its card as changed.
+    #[test]
+    fn folder_menu_settings_are_a_group_of_their_own() {
+        for key in [
+            "folder-menu-hover",
+            "folder-menu-preview",
+            "folder-menu-hidden",
+            "folder-menu-limit",
+            "folder-menu-timeout",
+            "folder-menu-click",
+            "folder-menu-middle",
+            "folder-menu-preview-shift",
+            "folder-menu-preview-info",
+        ] {
+            let row = find(key).expect("the row exists");
+            assert_eq!(
+                (row.page, row.group),
+                (PageId::Browsing, GroupId::FolderMenu),
+                "{key}"
+            );
+            assert!(!row.sub, "{key}");
+            assert!(row.value().is_some(), "{key}");
+        }
+        // The switches that turn hovering and previewing on come before the rest.
+        assert_eq!(find("folder-menu-hover").unwrap().order, 10);
+        assert_eq!(find("folder-menu-preview").unwrap().order, 20);
+        let s = Settings {
+            folder_menu_hidden: 2,
+            ..Settings::default()
+        };
+        let changed: Vec<&str> = changed(&s, Some(PageId::Browsing))
+            .iter()
+            .map(|row| row.key)
+            .collect();
+        assert_eq!(changed, ["folder-menu-hidden"]);
     }
 
     /// Nothing differs from the defaults in the defaults, and copying the defaults into changed

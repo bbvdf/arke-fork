@@ -49,16 +49,12 @@ pub(super) fn one_tab_per_folder(p: &Page<'_>, _: &mut Context<SettingsPanel>) -
     )
 }
 
-/// The counts the history button's two lists can be set to.
-pub(super) fn history_count_options() -> [(usize, Cow<'static, str>); 6] {
-    [
-        (10, "10".into()),
-        (20, "20".into()),
-        (30, "30".into()),
-        (50, "50".into()),
-        (75, "75".into()),
-        (100, "100".into()),
-    ]
+/// The counts the history button's two lists can be set to: 1 to 100, like the mod's
+/// "remembered" counts.
+pub(super) fn history_count_options() -> Vec<(usize, Cow<'static, str>)> {
+    (1..=100)
+        .map(|count| (count, Cow::Owned(count.to_string())))
+        .collect()
 }
 
 /// How many tabs and files the history button lists (`sidebar/menu.rs`).

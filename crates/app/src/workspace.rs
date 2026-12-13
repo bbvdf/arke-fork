@@ -42,6 +42,7 @@ mod palette_overlay;
 mod panes;
 pub(crate) mod pindrop;
 mod place_rename;
+pub(crate) mod program_history;
 mod rail;
 mod recycle_page;
 mod render;
@@ -393,6 +394,14 @@ pub(crate) struct Workspace {
     /// The folders of the tabs opened most recently, newest first: a tab still open is in it
     /// too, as the Explorer History Menu mod records them. `HISTORY_TABS_MAX` of them.
     recent_tabs: Vec<PathBuf>,
+    /// The programs that closed, with when (UNIX milliseconds), newest first: the history
+    /// menu's programs (`program_history.rs`, kept in `settings.program_history` across
+    /// restarts). Programs that keep running are not here, so they don't hold the menu's top.
+    program_history: Vec<(PathBuf, u64)>,
+    /// What the program scan saw last (`program_history.rs` keeps it).
+    program_watch: program_history::Watched,
+    /// The program scan's task: dropped with the window, which ends its thread.
+    _program_scan: Option<gpui::Task<()>>,
     /// The sidebar's own state: trees, menu, scrolling, keyboard, peek (`sidebar.rs` keeps it).
     sidebar: Entity<sidebar::Sidebar>,
     /// The window's small menu while open: a place's or heading's in the sidebar, a tab's, or the
@@ -631,6 +640,17 @@ impl Workspace {
             this.sync_look(window, cx);
             this.start_from_settings(&store, window, cx);
             this.sync_nav_buttons(cx);
+            // Another window's scan may have recorded a program close in the same settings file,
+            // and its tabs are in the same tab history: take back what settings keeps.
+            {
+                let settings = store.read(cx);
+                if this.program_history != settings.settings.program_history {
+                    this.program_history = settings.settings.program_history.clone();
+                }
+                if this.recent_tabs != settings.settings.recent_tabs {
+                    this.recent_tabs = settings.settings.recent_tabs.clone();
+                }
+            }
             cx.notify();
         });
         let redraw = crate::redraw::follow(
@@ -655,6 +675,11 @@ impl Workspace {
             recent_tabs: crate::settings::SettingsStore::try_global(cx)
                 .map(|s| s.read(cx).settings.recent_tabs.clone())
                 .unwrap_or_default(),
+            program_history: crate::settings::SettingsStore::try_global(cx)
+                .map(|s| program_history::normalized(&s.read(cx).settings.program_history))
+                .unwrap_or_default(),
+            program_watch: program_history::Watched::default(),
+            _program_scan: None,
             services,
             tabs: Vec::new(),
             active: 0,
@@ -702,8 +727,12 @@ impl Workspace {
             look_seen: theme::look(),
             start_clock: StartClock::for_window(started_at),
         };
-        let pane = this.make_pane(start_path, bench, started_at, window, cx);
+        let pane = this.make_pane(start_path.clone(), bench, started_at, window, cx);
         this.tabs.push(Tab::new(pane));
+        // The tab the window opens on is an open tab like any other for the history menu; the
+        // closed ones beside it stay this window's only (`remember_closed`).
+        this.remember_recent_tab(start_path, cx);
+        this.watch_programs(cx);
         if let Some(session) = restore {
             this.restore_session(&session, window, cx);
         }

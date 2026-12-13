@@ -52,6 +52,15 @@ fn lenient<T: DeserializeOwned + Default>(
     Ok(())
 }
 
+/// The items one history list may list: the mod takes 1 to 100. A file from a later version or a
+/// hand edit may hold another number; it is kept in that range rather than dropped.
+fn history_count(value: Value) -> serde_json::Result<usize> {
+    let count = value
+        .as_u64()
+        .ok_or_else(|| serde_json::Error::custom("history count: not a number"))?;
+    Ok((count as usize).clamp(1, 100))
+}
+
 impl<'de> Deserialize<'de> for Settings {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         from_keys(Map::deserialize(deserializer)?).map_err(D::Error::custom)
@@ -65,6 +74,7 @@ macro_rules! settings {
         plain: $($plain:ident)*;
         lenient: $($lenient:ident)*;
         sections: $($sections:ident)*;
+        counts: $($counts:ident)*;
         keys: $($list:ident)*;
     ) => {
         /// The settings in `keys`: the defaults, with what the file holds on top.
@@ -73,7 +83,7 @@ macro_rules! settings {
             let Settings {
                 version,
                 other,
-                $($plain,)* $($lenient,)* $($sections,)* $($list,)*
+                $($plain,)* $($lenient,)* $($sections,)* $($counts,)* $($list,)*
             } = &mut settings;
             // New settings are of this version; a file without one is from before versions.
             *version = 0;
@@ -81,6 +91,7 @@ macro_rules! settings {
             $(plain(&mut keys, stringify!($plain), $plain)?;)*
             $(lenient(&mut keys, stringify!($lenient), $lenient)?;)*
             $(with(&mut keys, stringify!($sections), $sections, known_sections)?;)*
+            $(with(&mut keys, stringify!($counts), $counts, history_count)?;)*
             $(with(&mut keys, stringify!($list), $list, string_list)?;)*
             // What is left has no setting here. `HANDLED_KEYS`: migrations read those from the
             // raw file, or this version writes them itself, so keeping them would write them
@@ -88,6 +99,10 @@ macro_rules! settings {
             // (the file, a backup, a plain `serde_json` read) leaves them out.
             keys.retain(|key, _| !HANDLED_KEYS.contains(&key.as_str()));
             *other = keys;
+            // The folder menu's dropdowns only offer a few numbers: keep a file's choice on one
+            // of them, with the default where it names another (a later version's, or a hand
+            // edit), so the card shows a word and the menu acts on a value it knows.
+            settings.keep_folder_menu_choices();
             Ok(settings)
         }
     };
@@ -96,7 +111,9 @@ macro_rules! settings {
 settings! {
     plain:
         pinned favorites quick_access_seen recycle_pinned recent one_tab_per_folder
-        history_tabs_max history_files_max folder_menu_hover folder_menu_preview recent_tabs preview_pane
+        folder_menu_hover folder_menu_preview folder_menu_hidden folder_menu_limit
+        folder_menu_timeout folder_menu_click folder_menu_middle folder_menu_preview_shift
+        folder_menu_preview_info program_history recent_tabs preview_pane
         external_preview external_preview_switch global_search search_skip_build_dirs
         search_history search_network search_network_auto search_network_excluded
         search_skipped_drives search_excluded net_places net_places_removed remote_places
@@ -122,6 +139,8 @@ settings! {
         update_channel_choice;
     sections:
         collapsed_sections hidden_sections;
+    counts:
+        history_tabs_max history_files_max;
     keys:
         sidebar_order pane_bar_order pane_bar_hidden nav_hidden nav_sidebar_top nav_pane_bar;
 }

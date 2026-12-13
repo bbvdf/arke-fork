@@ -420,11 +420,14 @@ impl Explorer {
     /// The name and badges in a Details row's Name column. The compare badge and the cloud glyph
     /// (OneDrive online-only, syncing) are part of this column so they don't push the later
     /// columns out of line. `cloud`: whether the folder is in a sync root, and the item's state.
+    /// A folder's expand button closes the column, vertically centered at its end: the button is
+    /// made even when the folder's icon is still loading, so hovering a row shows it at once.
     fn name_column(
         &self,
         ix: usize,
         entry: &Entry,
         rename_input: Option<(Entity<TextInput>, Option<NameError>)>,
+        folder: Option<PathBuf>,
         (in_cloud, sync): (bool, Option<arke_core::entry::CloudSync>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -450,6 +453,55 @@ impl Explorer {
                 self.compare_mark(&entry.name),
             ))
             .children(cloud_badge(ix, entry, in_cloud, sync))
+            .children(folder.map(|path| Self::folder_entry(ix, "row-folder-entry", path, cx)))
+    }
+
+    /// A folder's expand button in the file list (the Folder Hover Menu mod's): drawn once the
+    /// pointer is on the row, it opens the folder's contents menu.
+    ///
+    /// The mod's defaults are a 20 px box in the item's bottom-right corner, offset (0, 0),
+    /// fully opaque (`iconSize: 20`, `offsetX/Y: 0`, `opacity: 100`). The list keeps the size
+    /// but puts the box at the end of the name column, vertically centered, so it follows the
+    /// name instead of the window's edge and never covers the name. The button is laid out from
+    /// the row's name and path, not from the folder's icon: hovering a row shows it whether or
+    /// not the icon has loaded.
+    fn folder_entry(
+        ix: usize,
+        id: &'static str,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id((id, ix))
+            .invisible()
+            .group_hover(Self::check_group(ix), gpui::Styled::visible)
+            .flex_none()
+            .size(theme::scaled_px(20.))
+            .rounded(theme::r_4())
+            .border_1()
+            .border_color(theme::line())
+            .bg(theme::overlay())
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::wash_strong()))
+            // A left press belongs to the button, so the row behind it neither selects nor opens;
+            // a middle press falls through to the row, which opens the folder in a new tab once.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                svg()
+                    .path(Icon::ChevronRight.path())
+                    .size(theme::icon_sm())
+                    .text_color(theme::text()),
+            )
+            .on_click(cx.listener(move |_this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                cx.emit(ExplorerEvent::FolderContentsMenu {
+                    path: path.clone(),
+                    position: window.mouse_position(),
+                });
+            }))
     }
 
     /// A row's Name column: checkbox, tree lead, icon and name, as wide as the header's Name
@@ -534,45 +586,6 @@ impl Explorer {
                     .when(is_cut, |d| d.opacity(0.5))
                     // Just copied: a flash over the row's wash, under its content.
                     .children(copied.map(|serial| copy_flash(serial, false)))
-                    // A folder's expand button (the Folder Hover Menu mod's): shown while the
-                    // pointer is on the row, it opens the folder's contents menu.
-                    .when_some(folder_path, |d, path| {
-                        d.child(
-                            div()
-                                .id(("row-expand", ix))
-                                .absolute()
-                                .bottom(theme::s_2())
-                                .right(theme::s_2())
-                                .invisible()
-                                .group_hover(Self::check_group(ix), gpui::Styled::visible)
-                                .size(theme::icon())
-                                .flex_none()
-                                .rounded(theme::r_4())
-                                .border_1()
-                                .border_color(theme::line())
-                                .bg(theme::overlay())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::wash_strong()))
-                                .child(
-                                    svg()
-                                        .path(Icon::ChevronRight.path())
-                                        .size(theme::icon_sm())
-                                        .text_color(theme::text()),
-                                )
-                                .on_click(cx.listener(
-                                    move |_this, _: &ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(ExplorerEvent::FolderContentsMenu {
-                                            path: path.clone(),
-                                            position: window.mouse_position(),
-                                        });
-                                    },
-                                )),
-                        )
-                    })
                     .child(
                         self.name_block()
                             .children(check)
@@ -594,6 +607,7 @@ impl Explorer {
                                 ix,
                                 entry,
                                 rename_input,
+                                folder_path,
                                 (in_cloud, sync.get(&entry.name).copied()),
                                 cx,
                             )),
@@ -925,44 +939,34 @@ impl Explorer {
                                     })
                                     .children(play),
                             )
-                            .when_some(folder_path, |d, path| {
-                                d.child(
-                                    div()
-                                        .id(("tile-expand", ix))
-                                        .absolute()
-                                        .bottom(theme::s_2())
-                                        .right(theme::s_2())
-                                        .invisible()
-                                        .group_hover(Self::check_group(ix), gpui::Styled::visible)
-                                        .size(theme::icon())
-                                        .flex_none()
-                                        .rounded(theme::r_4())
-                                        .border_1()
-                                        .border_color(theme::line())
-                                        .bg(theme::overlay())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme::wash_strong()))
-                                        .child(
-                                            svg()
-                                                .path(Icon::ChevronRight.path())
-                                                .size(theme::icon_sm())
-                                                .text_color(theme::text()),
-                                        )
-                                        .on_click(cx.listener(
-                                            move |_this, _: &ClickEvent, window, cx| {
-                                                cx.stop_propagation();
-                                                cx.emit(ExplorerEvent::FolderContentsMenu {
-                                                    path: path.clone(),
-                                                    position: window.mouse_position(),
-                                                });
-                                            },
-                                        )),
-                                )
-                            })
-                            .child(label)
+                            .child(
+                                // A folder's expand button stays with its name. The name keeps
+                                // an equal margin on both sides, so it stays centered in the
+                                // tile; the right margin holds the button's box, which never
+                                // covers a letter and takes only its own press.
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .when(folder_path.is_some(), |d| {
+                                        d.pl(theme::s_24()).pr(theme::s_24())
+                                    })
+                                    .child(label)
+                                    .children(folder_path.map(|path| {
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(Self::folder_entry(
+                                                ix,
+                                                "tile-folder-entry",
+                                                path,
+                                                cx,
+                                            ))
+                                    })),
+                            )
                             // Last: GPUI paints in order, so they cover the thumbnail (#746).
                             .children(check)
                             .children(badge)

@@ -1,19 +1,25 @@
 //! The file list's folder contents menu: the Folder Hover Menu mod's menu. The file list's folder
-//! row shows an expand button while the pointer is on it; pressing it opens a column of the
-//! folder's items beside the row. In the columns a folder opens the next column once the pointer
-//! rests on its row, as the mod's Windows menu does; a file closes the columns past its column
-//! and shows what it is in a preview beside it; and pressing a row opens the folder.
+//! row shows an expand button on it; pressing it opens the folder's items in a column beside the
+//! row. Every column after it is a popup window of its own, opened beside the row that opened it,
+//! as the mod's Windows menu opens its submenus: a folder opens the next column once the pointer
+//! rests on its row, a file closes the columns past its own and shows what it is in a preview
+//! beside it, the ancestors of the open column stay lit, and pressing a row opens the folder.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyElement, App, Context, MouseDownEvent, Pixels, Point, SharedString, Window, div, img,
-    prelude::*, svg,
+    AnyElement, App, Bounds, Context, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Pixels, Point, SharedString, Window, div, img, prelude::*, svg,
 };
 use rust_i18n::t;
 
-use super::menu::{folder_rows, menu_glyph, truncate_middle};
+use super::menu::{
+    FOLDER_ROWS_SECS, MAX_FOLDER_ROWS, folder_rows, menu_glyph, truncate_middle,
+};
 use super::{HistoryList, SidebarAction, SidebarRow, row};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
@@ -21,14 +27,13 @@ use crate::explorer::{MenuConfirm, MenuDismiss, MenuDown, MenuLeft, MenuRight, M
 use crate::theme::{self, UiFont as _};
 use crate::workspace::Workspace;
 
-/// The most columns it opens: more would run past the screen.
-pub(super) const MAX_LEVELS: usize = 4;
+/// A column's narrowest and widest width: it takes the width of its longest row within these, as
+/// a Windows submenu does; longer names are cut in the middle by the row.
+const COLUMN_MIN_W: f32 = 190.;
+const COLUMN_MAX_W: f32 = 460.;
 
-/// A column's width, as the history menu's columns.
-const COLUMN_W: f32 = 220.;
-
-/// How long the pointer rests on a file row before its preview shows: the Folder Hover Menu
-/// mod's `previewDelayMs`.
+/// How long the pointer rests on a file row before its preview reads and shows: the Folder Hover
+/// Menu mod's `previewDelayMs`. Columns after a file row close then too.
 const PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(180);
 /// The preview's box and furniture, in points at 96 DPI, as the mod has them
 /// (`previewMaxWidth`, `previewMaxHeight`, `kPreviewPaddingDpi`, `kPreviewFooterHeightDpi`,
@@ -36,6 +41,9 @@ const PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(180)
 const PREVIEW_MAX_W: f32 = 480.;
 const PREVIEW_MAX_H: f32 = 360.;
 const PREVIEW_PAD: f32 = 10.;
+/// The room the picture and the text get inside the box: the box's width counts both paddings,
+/// as the mod's `previewMaxWidth` does.
+const PREVIEW_INNER_W: f32 = PREVIEW_MAX_W - 2. * PREVIEW_PAD;
 const PREVIEW_FOOTER_H: f32 = 20.;
 const PREVIEW_TEXT_LINE_H: f32 = 15.;
 const PREVIEW_TEXT_SIZE: f32 = 12.;
@@ -45,34 +53,207 @@ const PREVIEW_TEXT_TYPES: &[&str] = &[
     "txt", "md", "log", "ini", "cfg", "conf", "json", "xml", "yaml", "yml", "toml", "csv", "c",
     "h", "cpp", "hpp", "cs", "py", "js", "ts", "ps1", "bat", "cmd", "sh", "reg",
 ];
-/// The picture types the preview decodes (the ones the build's `image` has).
+/// The picture types the preview decodes itself (the ones the build's `image` has); the others
+/// (and a picture the decoder can't read) go to Windows' thumbnail provider.
 const PREVIEW_IMAGE_TYPES: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff", "ico"];
 
-/// What a rest on a menu row does: a folder opens its column beside the row, a file shows its
-/// preview and closes the columns past its own.
+/// Numbers every menu, preview and column read: a read or a rest detached from a closed menu, or
+/// from a branch since replaced, can't write into the next menu that numbers its state alike.
+static NEXT_MENU: AtomicU64 = AtomicU64::new(1);
+static NEXT_PREVIEW: AtomicU64 = AtomicU64::new(1);
+static NEXT_READ: AtomicU64 = AtomicU64::new(1);
+
+fn next_number(counter: &AtomicU64) -> u64 {
+    counter.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One folder listing asked of the read workers.
+struct FolderRead {
+    path: PathBuf,
+    hidden: bool,
+    limit: usize,
+    timeout: u64,
+    rows: flume::Sender<Vec<SidebarRow>>,
+}
+
+/// The folder menu's read workers: a few threads shared by every column, started with
+/// [`crate::explorer::spawn_thread`]. Resting on folder after folder asks an existing worker
+/// rather than making a thread of its own, and a slow share holds one worker, not a pile of
+/// blocked threads; [`folder_rows`]'s time limit bounds the wait.
+static READ_QUEUE: OnceLock<flume::Sender<FolderRead>> = OnceLock::new();
+
+fn read_queue() -> &'static flume::Sender<FolderRead> {
+    READ_QUEUE.get_or_init(|| {
+        let (tx, rx) = flume::unbounded::<FolderRead>();
+        let rx = Arc::new(rx);
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |workers| workers.get())
+            .clamp(2, 6);
+        for _ in 0..workers {
+            let rx = Arc::clone(&rx);
+            crate::explorer::spawn_thread("folder-menu-read", move || loop {
+                let Ok(job) = rx.recv() else { break };
+                let rows = folder_rows(&job.path, job.hidden, job.limit, job.timeout);
+                let _ = job.rows.send(rows);
+            });
+        }
+        tx
+    })
+}
+
+/// A column-and-row position still in the menu after the columns are cut to `keep`, with the row
+/// still in its column: `None` once its column or row is gone.
+fn kept_row(position: Option<(usize, usize)>, items: &[usize], keep: usize) -> Option<(usize, usize)> {
+    position.filter(|(level, row)| {
+        *level < keep && items.get(*level).is_some_and(|len| *row < *len)
+    })
+}
+
+/// Where the highlight goes when the columns are cut to `keep`: the same row when it is still
+/// there, else the row of the last kept column that opened it (its first row when none did).
+fn highlight_after_cut(
+    highlighted: Option<(usize, usize)>,
+    items: &[usize],
+    opened: &[Option<usize>],
+    keep: usize,
+) -> Option<(usize, usize)> {
+    if let Some(position) = kept_row(highlighted, items, keep) {
+        return Some(position);
+    }
+    let level = keep.saturating_sub(1);
+    let row = if keep >= 2 {
+        opened.get(keep - 2).copied().flatten().unwrap_or(0)
+    } else {
+        0
+    };
+    Some((level, row))
+}
+
+/// What a rest on a menu row does: a folder opens its column beside the row, a file closes the
+/// columns past its own and shows its preview (when the settings allow it).
 #[derive(Clone)]
 enum RowHover {
     Folder(PathBuf),
     File(PathBuf),
 }
 
-/// The folder menu's two settings: whether a folder's column opens while the pointer rests on its
-/// row, and whether a file's preview shows then.
-fn menu_settings(cx: &App) -> (bool, bool) {
-    crate::settings::SettingsStore::try_global(cx).map_or((true, true), |store| {
+/// Where a click on a folder row puts the folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabTarget {
+    /// In the tab that is showing, as Windows' "open in the current tab".
+    Current,
+    /// In a new tab at the end of the strip.
+    New,
+    /// Nothing: the setting asks for no action.
+    None,
+}
+
+/// `setting` (the mod's `folderMenuClick` / `folderMenuMiddle`) as a [`TabTarget`]: 0 the current
+/// tab, 1 a new tab, 2 no action.
+fn tab_target(setting: u8) -> TabTarget {
+    match setting {
+        0 => TabTarget::Current,
+        1 => TabTarget::New,
+        _ => TabTarget::None,
+    }
+}
+
+/// Whether to list hidden items: `mode` 0 follows the file list's own setting, 1 hides them, 2
+/// shows them (the mod's `folderMenuHidden`).
+fn shows_hidden(mode: u8, main_list: bool) -> bool {
+    match mode {
+        0 => main_list,
+        1 => false,
+        _ => true,
+    }
+}
+
+/// Whether a file row shows its preview: the master switch must be on, and
+/// [`folder_menu_preview_shift`](crate::settings::Settings::folder_menu_preview_shift) says
+/// whether Shift must be held. Off (the default), a rest shows the preview and Shift hides it;
+/// on, Shift must be held. With the master switch off no file is ever read for a preview.
+fn previews_on(preview: bool, require_shift: bool, shift: bool) -> bool {
+    preview && (require_shift == shift)
+}
+
+/// The first row after `from` (wrapping around) whose label starts with `typed`, as a Windows
+/// menu's type-ahead finds it; `from` is the row the keys are on, so a second letter moves on.
+fn next_by_letter(labels: &[SharedString], from: usize, typed: char) -> Option<usize> {
+    let typed = typed.to_lowercase().next()?;
+    let count = labels.len();
+    if count == 0 {
+        return None;
+    }
+    let start = if from < count { from } else { count - 1 };
+    (1..=count)
+        .map(|step| (start + step) % count)
+        .find(|&ix| labels[ix].to_lowercase().starts_with(typed))
+}
+
+/// The folder menu's settings, as the menu reads them once a frame.
+#[derive(Clone, Copy)]
+struct MenuSettings {
+    hover: bool,
+    preview: bool,
+    preview_shift: bool,
+    preview_info: bool,
+    click: u8,
+    middle: u8,
+    hidden: u8,
+    limit: usize,
+    timeout: u64,
+}
+
+impl Default for MenuSettings {
+    fn default() -> Self {
+        Self {
+            hover: true,
+            preview: true,
+            preview_shift: false,
+            preview_info: true,
+            click: 0,
+            middle: 1,
+            hidden: 0,
+            limit: MAX_FOLDER_ROWS,
+            timeout: FOLDER_ROWS_SECS,
+        }
+    }
+}
+
+/// The folder menu's settings: whether a rest opens a folder's column or shows a file's preview,
+/// whether Shift suppresses the preview, the preview's info footer, where clicks put a folder,
+/// and what a folder's listing may show and how long it may take.
+fn menu_settings(cx: &App) -> MenuSettings {
+    crate::settings::SettingsStore::try_global(cx).map_or_else(MenuSettings::default, |store| {
         let settings = &store.read(cx).settings;
-        (settings.folder_menu_hover, settings.folder_menu_preview)
+        MenuSettings {
+            hover: settings.folder_menu_hover,
+            preview: settings.folder_menu_preview,
+            preview_shift: settings.folder_menu_preview_shift,
+            preview_info: settings.folder_menu_preview_info,
+            click: settings.folder_menu_click,
+            middle: settings.folder_menu_middle,
+            hidden: settings.folder_menu_hidden,
+            limit: settings.folder_menu_limit,
+            timeout: settings.folder_menu_timeout,
+        }
     })
 }
 
 /// One folder's contents menu, as the file list opens it.
 pub(in crate::workspace) struct FolderMenu {
+    /// This menu's number: a read or a rest from another menu lands nowhere.
+    id: u64,
+    /// Grows whenever a column is opened or closed: a rest armed before the branch it was on was
+    /// replaced does not close the branch that replaced it.
+    generation: u64,
     /// Where its first column goes, in the window.
     position: Point<Pixels>,
-    /// The window it is drawn in (`popup.rs`).
-    popup: crate::popup::Single,
-    /// One column per folder opened: the first is the folder whose button was pressed.
+    /// One column per folder opened: each is a popup window of its own. They share one [`Group`]
+    /// so a column that moves (rows scroll, items land, a panel grows) redraws its subcolumns.
     levels: Vec<FolderLevel>,
+    /// The popups of this menu: every column and the preview, refreshed together.
+    group: crate::popup::Group,
     /// The keys while it is open: Esc closes it, the arrows move between the rows and columns.
     focus: gpui::FocusHandle,
     /// Whether it has taken the keyboard yet.
@@ -82,21 +263,35 @@ pub(in crate::workspace) struct FolderMenu {
     /// The row the arrow keys are on: which column, which row.
     highlighted: Option<(usize, usize)>,
     /// The row the pointer is resting on, waiting out the hover delay that opens its column (or
-    /// closes the columns past it): which column and row, then the task. Dropped when the pointer
-    /// leaves that same row, as the menu's own `hover_task` does in `explorer/menu/keys.rs`.
+    /// closes the columns past it and reads its preview): which column and row, then the task.
+    /// Dropped when the pointer leaves that same row, as the menu's own `hover_task` does in
+    /// `explorer/menu/keys.rs`.
     hover_task: Option<((usize, usize), gpui::Task<()>)>,
+    /// The row the pointer is on (column, row): Enter uses the highlight it moves, and a Shift
+    /// change re-checks this row's preview.
+    pointer: Option<(usize, usize)>,
+    /// Whether Shift is held: a rest's preview follows the last mouse move or modifier change.
+    shift_down: bool,
     /// What the file row under the pointer shows of its file, after the pointer rests on it.
     preview: Option<FolderPreview>,
-    /// Numbers the previews: a later one throws away an earlier read's answer, even when the
-    /// earlier preview is already gone.
-    preview_epoch: u64,
 }
 
-/// One column: a folder's items, directories first.
+/// One column: a folder's items, directories first. It is one popup window: its own panel, so it
+/// opens beside its parent column's actual window and flips left or moves up on its own at the
+/// screen's edges.
 pub(super) struct FolderLevel {
     /// The folder it lists (the columns' keys: a read's answer lands only if it is still here).
     path: PathBuf,
     items: Vec<SidebarRow>,
+    popup: crate::popup::Single,
+    /// The row in this column whose folder opened the column after it: it stays lit while that
+    /// column is open, as a Windows menu leaves its ancestors lit.
+    opened_row: Option<usize>,
+    /// Each row's place in this popup's window as last drawn (logical pixels), for the column
+    /// that hangs beside it and for the preview. Scrolling moves them; the popup follows them.
+    rows: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+    /// Numbers this level's reads: an answer from one before the last is dropped.
+    read: u64,
 }
 
 impl Workspace {
@@ -108,18 +303,25 @@ impl Workspace {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(old) = self.folder_menu.take() {
+            // Its columns are popups of their own: tell them their menu is gone.
+            old.group.refresh(cx);
+        }
         self.menu = None;
         self.folder_menu = Some(FolderMenu {
+            id: next_number(&NEXT_MENU),
+            generation: 0,
             position,
-            popup: crate::popup::Single::new(),
             levels: vec![loading_level(path.clone())],
+            group: crate::popup::Group::default(),
             focus: cx.focus_handle(),
             has_keys: false,
             return_focus: None,
             highlighted: None,
             hover_task: None,
+            pointer: None,
+            shift_down: false,
             preview: None,
-            preview_epoch: 0,
         });
         cx.stop_propagation();
         cx.notify();
@@ -127,22 +329,51 @@ impl Workspace {
     }
 
     /// Reads `path` for column `level` in the background and puts what it found in, if that
-    /// column still lists that folder.
+    /// column still lists that folder and no later read replaced this one. The listing's hidden
+    /// items, limit and timeout are the settings'.
     fn read_folder_level(&mut self, level: usize, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(menu) = self.folder_menu.as_mut() else {
+            return;
+        };
+        let menu_id = menu.id;
+        let settings = menu_settings(cx);
+        let main_hidden = crate::settings::SettingsStore::try_global(cx)
+            .is_some_and(|store| store.read(cx).settings.show_hidden);
+        let (hidden, limit, timeout) = (
+            shows_hidden(settings.hidden, main_hidden),
+            settings.limit,
+            settings.timeout,
+        );
+        let Some(slot) = menu
+            .levels
+            .get_mut(level)
+            .filter(|slot| slot.path == path)
+        else {
+            return;
+        };
+        let read_id = next_number(&NEXT_READ);
+        slot.read = read_id;
         let (tx, rx) = flume::bounded::<Vec<SidebarRow>>(1);
         let read = path.clone();
-        crate::explorer::spawn_thread("folder-menu", move || {
-            let _ = tx.send(folder_rows(&read));
+        // One of the menu's read workers lists it: no thread per hover, and a slow share only
+        // holds its worker until `folder_rows` gives up after the setting's seconds.
+        let _ = read_queue().send(FolderRead {
+            path: read,
+            hidden,
+            limit,
+            timeout,
+            rows: tx,
         });
         cx.spawn(async move |this, cx| {
             if let Ok(rows) = rx.recv_async().await {
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(level) = this
-                        .folder_menu
-                        .as_mut()
-                        .and_then(|menu| menu.levels.get_mut(level))
+                    if let Some(menu) = this.folder_menu.as_mut().filter(|menu| menu.id == menu_id)
+                        && let Some(level) = menu.levels.get_mut(level)
+                        && level.read == read_id
                         && level.path == path
                     {
+                        level.rows.borrow_mut().clear();
+                        level.rows.borrow_mut().resize(rows.len(), None);
                         level.items = rows;
                         cx.notify();
                     }
@@ -152,42 +383,126 @@ impl Workspace {
         .detach();
     }
 
-    /// Opens `path` in a column after `level` (its row's button was pressed): the columns past
-    /// it go, and the folder is read in the background.
-    fn expand_folder_level(&mut self, level: usize, path: PathBuf, cx: &mut Context<Self>) {
+    /// Cuts the columns to `keep`, as every path that closes columns does: the columns past it
+    /// and their popups go, a preview or rest that lost its column goes with them, and the
+    /// highlight (the pointer's row included) is put back on a row that still exists. The
+    /// columns that stay redraw, so a popup of a column that went closes at once.
+    fn truncate_folder_levels(&mut self, keep: usize, cx: &mut Context<Self>) {
         let Some(menu) = self.folder_menu.as_mut() else {
             return;
         };
-        if menu.levels.len() > level + 1 && menu.levels[level + 1].path == path {
-            // Already open, with whatever follows it: keep it, drop the rest.
-            let keep = level + 2;
-            menu.levels.truncate(keep);
-            cx.notify();
-            return;
+        let old_len = menu.levels.len();
+        let keep = keep.min(old_len);
+        menu.generation = menu.generation.wrapping_add(1);
+        menu.levels.truncate(keep);
+        if old_len > keep
+            && let Some(last) = menu.levels.last_mut()
+        {
+            // Its own column is gone, so it is nobody's ancestor now.
+            last.opened_row = None;
         }
-        if level + 1 >= MAX_LEVELS {
-            return;
-        }
-        menu.levels.truncate(level + 1);
-        menu.levels.push(loading_level(path.clone()));
-        menu.highlighted = None;
+        // Nothing armed on a column that went can still answer.
+        menu.hover_task = None;
+        menu.preview = None;
+        let items: Vec<usize> = menu.levels.iter().map(|level| level.items.len()).collect();
+        let opened: Vec<Option<usize>> = menu.levels.iter().map(|level| level.opened_row).collect();
+        menu.pointer = kept_row(menu.pointer, &items, keep);
+        menu.highlighted = highlight_after_cut(menu.highlighted, &items, &opened, keep);
+        menu.group.refresh(cx);
         cx.notify();
-        self.read_folder_level(level + 1, path, cx);
     }
 
-    /// The pointer rests on row `ix` of column `level`: a folder opens its column beside it, a
-    /// file shows its preview and closes the columns past this one, both once the system's hover
-    /// delay has run out, as the mod's Windows menu opens and closes its submenus. A rest that
-    /// asks for what is already there waits for nothing.
-    fn folder_menu_hover(&mut self, level: usize, ix: usize, hover: RowHover, cx: &mut Context<Self>) {
-        match &hover {
-            RowHover::File(path) => self.preview_folder_row(level, ix, path.clone(), cx),
-            // The column takes the room the preview had: only one of them shows at a time.
-            RowHover::Folder(_) => self.close_folder_preview(level, ix, cx),
+    /// Opens `path` in a column after `level` (its row `row`'s button was pressed, or the keys
+    /// asked for it): the columns past it go, and the folder is read in the background. The row it
+    /// opened from stays lit while the new column is open. `select_child` puts the keys on the new
+    /// column's first row (the Right key); a rest leaves them on the row the pointer is on.
+    fn expand_folder_level(
+        &mut self,
+        level: usize,
+        row: usize,
+        path: PathBuf,
+        select_child: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.folder_menu.as_ref() else {
+            return;
+        };
+        if level >= menu.levels.len() {
+            return;
         }
+        let reuse = menu.levels.len() > level + 1 && menu.levels[level + 1].path == path;
+        self.truncate_folder_levels(if reuse { level + 2 } else { level + 1 }, cx);
         let Some(menu) = self.folder_menu.as_mut() else {
             return;
         };
+        let Some(level_slot) = menu.levels.get_mut(level) else {
+            return;
+        };
+        level_slot.opened_row = Some(row);
+        if reuse
+            && let Some(child) = menu.levels.get_mut(level + 1)
+        {
+            // Whatever it had opened deeper is gone.
+            child.opened_row = None;
+        }
+        let highlight = if select_child { (level + 1, 0) } else { (level, row) };
+        menu.highlighted = Some(highlight);
+        if !reuse {
+            menu.levels.push(loading_level(path.clone()));
+            menu.group.refresh(cx);
+            cx.notify();
+            self.read_folder_level(level + 1, path, cx);
+        } else {
+            menu.group.refresh(cx);
+            cx.notify();
+        }
+    }
+
+    /// Closes the columns after `level` (the row `row` was left for a file): the row stops being
+    /// an ancestor, and the keys go to it. The columns and everything they held go through
+    /// [`Self::truncate_folder_levels`], so no old rest or preview can outlive them.
+    fn close_levels_after(&mut self, level: usize, row: usize, cx: &mut Context<Self>) {
+        let Some(menu) = self.folder_menu.as_ref() else {
+            return;
+        };
+        if menu.levels.len() <= level + 1 {
+            return;
+        }
+        self.truncate_folder_levels(level + 1, cx);
+        if let Some(menu) = self.folder_menu.as_mut() {
+            menu.highlighted = Some((level, row));
+        }
+        cx.notify();
+    }
+
+    /// The pointer rests on row `ix` of column `level`: a folder opens its column beside it after
+    /// the system's hover delay, as the mod's Windows menu does; a file closes the columns past
+    /// this one and reads its preview after [`PREVIEW_DELAY`]. A rest that asks for what is
+    /// already there waits for nothing. A rest armed on a branch since replaced does nothing.
+    fn folder_menu_hover(
+        &mut self,
+        level: usize,
+        ix: usize,
+        hover: RowHover,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = menu_settings(cx);
+        let Some(menu) = self.folder_menu.as_mut() else {
+            return;
+        };
+        // A preview belongs to the row under the pointer: another row, or a row that now holds
+        // another file (a branch replaced under it), takes it away at once.
+        let keep_preview = match &hover {
+            RowHover::File(path) => menu.preview.as_ref().is_some_and(|preview| {
+                preview.level == level && preview.row == ix && preview.path == *path
+            }),
+            RowHover::Folder(_) => false,
+        };
+        if menu.preview.is_some() && !keep_preview {
+            menu.preview = None;
+            menu.group.refresh(cx);
+            cx.notify();
+        }
         // Already waiting on this very row: let its delay run out rather than start it again.
         if menu
             .hover_task
@@ -197,32 +512,62 @@ impl Workspace {
             return;
         }
         menu.hover_task = None;
-        let settled = match &hover {
+        let shift = menu.shift_down;
+        let wanted = match &hover {
             RowHover::Folder(path) => {
-                menu.levels.len() == level + 2 && menu.levels[level + 1].path == *path
+                menu.levels.len() == level + 2
+                    && menu.levels[level + 1].path == *path
+                    && menu.levels[level].opened_row == Some(ix)
             }
-            RowHover::File(_) => menu.levels.len() == level + 1,
+            RowHover::File(path) => {
+                let previewed = !previews_on(settings.preview, settings.preview_shift, shift)
+                    || menu.preview.as_ref().is_some_and(|preview| {
+                        preview.level == level && preview.row == ix && preview.path == *path
+                    });
+                menu.levels.len() <= level + 1 && previewed
+            }
         };
-        if settled {
+        if wanted {
             return;
         }
-        if matches!(hover, RowHover::Folder(_)) && level + 1 >= MAX_LEVELS {
-            return;
-        }
-        let wait = crate::platform::sys::mouse_hover_time();
+        let wait = match hover {
+            RowHover::Folder(_) => crate::platform::sys::mouse_hover_time(),
+            RowHover::File(_) => PREVIEW_DELAY,
+        };
+        let menu_id = menu.id;
+        let generation = menu.generation;
         menu.hover_task = Some((
             (level, ix),
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
-                let _ = this.update(cx, |this, cx| match hover {
-                    RowHover::Folder(path) => this.expand_folder_level(level, path, cx),
-                    RowHover::File(_) => {
-                        if let Some(menu) = this.folder_menu.as_mut()
-                            && menu.levels.len() > level + 1
-                        {
-                            menu.levels.truncate(level + 1);
-                            menu.highlighted = None;
-                            cx.notify();
+                let _ = this.update(cx, |this, cx| {
+                    // The menu closed, the branch this rest was armed on was replaced (a slower
+                    // rest must not close the new branch's columns), or the pointer left.
+                    let Some(menu) = this.folder_menu.as_ref() else {
+                        return;
+                    };
+                    if menu.id != menu_id
+                        || menu.generation != generation
+                        || menu.pointer != Some((level, ix))
+                    {
+                        return;
+                    }
+                    match hover {
+                        RowHover::Folder(path) => {
+                            this.expand_folder_level(level, ix, path, false, cx)
+                        }
+                        RowHover::File(path) => {
+                            this.close_levels_after(level, ix, cx);
+                            // Shift may have changed while the pointer rested: the last
+                            // modifier change is the one that decides.
+                            let settings = menu_settings(cx);
+                            let shift = this
+                                .folder_menu
+                                .as_ref()
+                                .is_some_and(|menu| menu.shift_down);
+                            if previews_on(settings.preview, settings.preview_shift, shift) {
+                                this.show_folder_preview(level, ix, path, cx);
+                            }
                         }
                     }
                 });
@@ -231,8 +576,8 @@ impl Workspace {
     }
 
     /// Shows what `path` is while the pointer rests on row `row` of column `level`: the mod's
-    /// preview, `previewDelayMs` after the pointer arrives.
-    fn preview_folder_row(
+    /// preview, [`PREVIEW_DELAY`] after the pointer arrives (so only then is it read at all).
+    fn show_folder_preview(
         &mut self,
         level: usize,
         row: usize,
@@ -242,22 +587,28 @@ impl Workspace {
         let Some(menu) = self.folder_menu.as_mut() else {
             return;
         };
+        if menu.levels.get(level).is_none() {
+            return;
+        }
         if menu
             .preview
             .as_ref()
-            .is_some_and(|preview| preview.level == level && preview.row == row)
+            .is_some_and(|preview| {
+                preview.level == level && preview.row == row && preview.path == path
+            })
         {
             return;
         }
-        let epoch = menu.preview_epoch + 1;
-        menu.preview_epoch = epoch;
+        if menu.preview.take().is_some() {
+            menu.group.refresh(cx);
+        }
+        let epoch = next_number(&NEXT_PREVIEW);
         menu.preview = Some(FolderPreview {
             level,
             row,
             path: path.clone(),
             popup: crate::popup::Single::new(),
             content: PreviewContent::Loading,
-            ready: false,
             epoch,
         });
         cx.notify();
@@ -267,35 +618,29 @@ impl Workspace {
             let _ = tx.send(read_preview(&read));
         });
         cx.spawn(async move |this, cx| {
-            // The pointer resting this long is what shows it, as the mod's delay does.
-            cx.background_executor().timer(PREVIEW_DELAY).await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(preview) = this.folder_menu.as_mut().and_then(|menu| menu.preview.as_mut())
-                    && preview.epoch == epoch
-                {
-                    preview.ready = true;
-                    cx.notify();
-                }
-            });
             if let Ok(read) = rx.recv_async().await {
                 let content = preview_content(read);
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(preview) =
-                        this.folder_menu.as_mut().and_then(|menu| menu.preview.as_mut())
-                        && preview.epoch == epoch
-                    {
-                        preview.content = content;
-                        // Shown already: the rest fills in under it.
-                        preview.ready = true;
-                        cx.notify();
+                    let Some(menu) = this.folder_menu.as_mut() else {
+                        return;
+                    };
+                    // A later rest (in this menu or another) throws away this answer, even when
+                    // the menu that asked is gone.
+                    if menu.preview.as_ref().map(|preview| preview.epoch) != Some(epoch) {
+                        return;
                     }
+                    if let Some(mut preview) = menu.preview.take() {
+                        preview.content = content;
+                        menu.preview = Some(preview);
+                    }
+                    cx.notify();
                 });
             }
         })
         .detach();
     }
 
-    /// Takes the preview away: the pointer left its row, or a folder row replaced it.
+    /// Takes the preview away: the pointer left its row.
     fn close_folder_preview(&mut self, level: usize, row: usize, cx: &mut Context<Self>) {
         if let Some(menu) = self.folder_menu.as_mut()
             && menu
@@ -304,22 +649,27 @@ impl Workspace {
                 .is_some_and(|preview| preview.level == level && preview.row == row)
         {
             menu.preview = None;
+            menu.group.refresh(cx);
             cx.notify();
         }
     }
 
-    /// The pointer left row `ix`: what that row was about to open waits for another rest, and
-    /// what it showed goes at once. A row the pointer has already left does not cancel the row it
-    /// went to.
+    /// The pointer left row `ix`: what that row was about to open or show waits for another rest,
+    /// and what it showed goes at once. A row the pointer has already left does not cancel the row
+    /// it went to.
     fn folder_menu_hover_cancel(&mut self, level: usize, ix: usize, cx: &mut Context<Self>) {
         self.close_folder_preview(level, ix, cx);
-        if let Some(menu) = self.folder_menu.as_mut()
-            && menu
+        if let Some(menu) = self.folder_menu.as_mut() {
+            if menu.pointer == Some((level, ix)) {
+                menu.pointer = None;
+            }
+            if menu
                 .hover_task
                 .as_ref()
                 .is_some_and(|(row, _)| *row == (level, ix))
-        {
-            menu.hover_task = None;
+            {
+                menu.hover_task = None;
+            }
         }
     }
 
@@ -334,12 +684,27 @@ impl Workspace {
         {
             window.focus(&back, cx);
         }
+        // Every column and the preview close themselves: their content is gone with the menu.
+        menu.group.refresh(cx);
         cx.notify();
+    }
+
+    /// [`crate::popup::Single::ensure_keyed`]'s way back to one column: `key` is its number.
+    fn folder_level_slot(this: &mut Self, key: usize) -> Option<&mut crate::popup::Single> {
+        this.folder_menu
+            .as_mut()?
+            .levels
+            .get_mut(key)
+            .map(|level| &mut level.popup)
     }
 
     /// [`crate::popup::Single::ensure`]'s way back to the preview.
     fn folder_preview_popup(this: &mut Self) -> Option<&mut crate::popup::Single> {
-        this.folder_menu.as_mut()?.preview.as_mut().map(|p| &mut p.popup)
+        this.folder_menu
+            .as_mut()?
+            .preview
+            .as_mut()
+            .map(|p| &mut p.popup)
     }
 
     /// The preview's panel: the picture, the first lines, or the path, with a footer saying the
@@ -348,14 +713,17 @@ impl Workspace {
         &mut self,
         _max_h: Pixels,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let info = menu_settings(cx).preview_info;
         let preview = self.folder_menu.as_ref()?.preview.as_ref()?;
         let pad = crate::theme::scaled_px(PREVIEW_PAD);
+        let inner_w = crate::theme::scaled_px(PREVIEW_INNER_W);
         let (body, footer): (AnyElement, String) = match &preview.content {
             PreviewContent::Loading => (
                 div()
-                    .p(pad)
+                    .py(pad)
+                    .max_w(inner_w)
                     .text_color(theme::text_muted())
                     .child(t!("history.loading").into_owned())
                     .into_any_element(),
@@ -370,10 +738,12 @@ impl Workspace {
                 let side = |value: gpui::DevicePixels| crate::theme::scaled_px(value.0 as f32);
                 (
                     div()
-                        .p(pad)
+                        .py(pad)
+                        .max_w(inner_w)
                         .child(img(image.clone()).w(side(bounds.width)).h(side(bounds.height)))
                         .into_any_element(),
-                    format!("{} × {} · {}", size.0, size.1, human_size(*bytes)),
+                    info.then(|| format!("{} × {} · {}", size.0, size.1, human_size(*bytes)))
+                        .unwrap_or_default(),
                 )
             }
             PreviewContent::Text {
@@ -382,7 +752,8 @@ impl Workspace {
                 bytes,
             } => (
                 div()
-                    .p(pad)
+                    .py(pad)
+                    .max_w(inner_w)
                     .flex()
                     .flex_col()
                     .children(lines.iter().map(|line| {
@@ -394,14 +765,16 @@ impl Workspace {
                             .child(line.clone())
                     }))
                     .into_any_element(),
-                format!("{} · {}", human_size(*bytes), encoding),
+                info.then(|| format!("{} · {}", human_size(*bytes), encoding))
+                    .unwrap_or_default(),
             ),
             PreviewContent::Info { bytes } => (
                 div()
-                    .p(pad)
+                    .py(pad)
+                    .max_w(inner_w)
                     .child(preview.path.display().to_string())
                     .into_any_element(),
-                human_size(*bytes),
+                info.then(|| human_size(*bytes)).unwrap_or_default(),
             ),
         };
         Some(
@@ -411,6 +784,8 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .max_w(crate::theme::scaled_px(PREVIEW_MAX_W))
+                // The box's width counts both paddings, as the mod's `previewMaxWidth` does.
+                .px(pad)
                 .rounded(crate::theme::scaled_px(8.))
                 .bg(theme::overlay())
                 .shadow(theme::elev_menu())
@@ -421,7 +796,6 @@ impl Workspace {
                     d.child(
                         div()
                             .h(crate::theme::scaled_px(PREVIEW_FOOTER_H))
-                            .px(pad)
                             .flex()
                             .items_center()
                             .text_size(crate::theme::scaled_px(PREVIEW_TEXT_SIZE))
@@ -433,7 +807,7 @@ impl Workspace {
         )
     }
 
-    /// The preview's window went away: forget it.
+    /// The preview's window went away: forget it, and only it. The columns it hangs beside stay.
     fn close_folder_preview_popup(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.folder_menu.as_mut() {
             menu.preview = None;
@@ -442,17 +816,22 @@ impl Workspace {
     }
 
     /// Opens the preview beside the row it names, once the pointer has rested on it: its own
-    /// window, to the right of the column the row is in.
+    /// window, beside the row as last drawn in its column's window (not counted from the row's
+    /// number, so scrolling and a column shifted up still line them up).
     fn ensure_folder_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let beside = self.folder_menu.as_ref().and_then(|menu| {
-            let preview = menu.preview.as_ref().filter(|preview| preview.ready)?;
-            let parent = std::rc::Rc::downgrade(menu.popup.state()?);
-            let row_h = theme::h_ctl_sm() + theme::s_4();
-            let top = theme::s_4() + row_h * preview.row as f32;
-            let left = crate::theme::scaled_px(COLUMN_W) * preview.level as f32;
-            Some((parent, top, left, row_h))
+            let preview = menu.preview.as_ref()?;
+            let parent = menu
+                .levels
+                .get(preview.level)?
+                .popup
+                .state()
+                .map(Rc::downgrade)?;
+            let rows = Rc::clone(&menu.levels.get(preview.level)?.rows);
+            let row = preview.row;
+            Some((parent, rows, row, menu.group.clone()))
         });
-        let Some((parent, top, left, row_h)) = beside else {
+        let Some((parent, rows, row, group)) = beside else {
             return;
         };
         let Some(preview) = self
@@ -462,16 +841,12 @@ impl Workspace {
         else {
             return;
         };
-        preview.popup.ensure(
+        preview.popup.ensure_in(
+            &group,
             || crate::popup::Anchor::Beside {
                 parent,
-                row: std::rc::Rc::new(move || {
-                    Some(gpui::Bounds {
-                        origin: gpui::point(left, gpui::px(f32::from(top))),
-                        size: gpui::size(gpui::px(1.), gpui::px(f32::from(row_h))),
-                    })
-                }),
-                pad: theme::s_4(),
+                row: Rc::new(move || rows.borrow().get(row).copied().flatten()),
+                pad: gpui::px(0.),
             },
             Self::folder_preview_popup,
             Self::folder_preview_panel,
@@ -481,13 +856,8 @@ impl Workspace {
         );
     }
 
-    /// [`crate::popup::Single::ensure`]'s way back to the menu.
-    fn folder_menu_popup(this: &mut Self) -> Option<&mut crate::popup::Single> {
-        this.folder_menu.as_mut().map(|menu| &mut menu.popup)
-    }
-
-    /// The keys while the menu is open: Esc closes it; Up/Down walk the column the pointer last
-    /// showed, Left goes back a column, Right opens the row's folder beside it, Enter opens it.
+    /// The keys while the menu is open: Esc closes it; Up/Down walk the column the keys are on,
+    /// Left goes back a column, Right opens the row's folder beside it, Enter opens it.
     pub(in crate::workspace) fn folder_menu_step(&mut self, down: bool, cx: &mut Context<Self>) {
         let Some(menu) = self.folder_menu.as_mut() else {
             return;
@@ -497,7 +867,8 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let Some(items) = menu.levels.get(level).map(|l| l.items.len()) else {
+        let level = level.min(menu.levels.len().saturating_sub(1));
+        let Some(items) = menu.levels.get(level).map(|level| level.items.len()) else {
             return;
         };
         let next = if down {
@@ -523,24 +894,70 @@ impl Workspace {
             self.close_folder_menu(window, cx);
             return;
         }
+        let opened = self
+            .folder_menu
+            .as_ref()
+            .and_then(|menu| menu.levels.get(level - 1))
+            .and_then(|level| level.opened_row)
+            .unwrap_or(0);
+        self.truncate_folder_levels(level, cx);
         if let Some(menu) = self.folder_menu.as_mut() {
-            menu.levels.truncate(level);
-            menu.highlighted = Some((level - 1, 0));
+            menu.highlighted = Some((level - 1, opened));
         }
         cx.notify();
     }
 
-    /// Right or Enter: the highlighted folder opens its column beside this one; a file opens (or,
-    /// with Shift held, shows in its folder).
+    /// Esc: closes the deepest column and leaves those before it, as a Windows menu's Esc does;
+    /// at the first column it closes the menu.
+    pub(in crate::workspace) fn folder_menu_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(levels) = self.folder_menu.as_ref().map(|menu| menu.levels.len()) else {
+            return;
+        };
+        if levels <= 1 {
+            self.close_folder_menu(window, cx);
+            return;
+        }
+        let level = levels - 1;
+        let opened = self
+            .folder_menu
+            .as_ref()
+            .and_then(|menu| menu.levels.get(level - 1))
+            .and_then(|level| level.opened_row)
+            .unwrap_or(0);
+        self.truncate_folder_levels(level, cx);
+        if let Some(menu) = self.folder_menu.as_mut() {
+            menu.highlighted = Some((level - 1, opened));
+        }
+        cx.notify();
+    }
+
+    /// Right: the highlighted folder opens its column beside this one.
+    pub(in crate::workspace) fn folder_menu_right(&mut self, cx: &mut Context<Self>) {
+        let Some((level, row)) = self.folder_menu.as_ref().and_then(|menu| menu.highlighted) else {
+            return;
+        };
+        let action = self
+            .folder_menu
+            .as_ref()
+            .and_then(|menu| menu.levels.get(level))
+            .and_then(|level| level.items.get(row))
+            .map(|(_, action)| action.clone());
+        if let Some(SidebarAction::FolderInMenu(path)) = action {
+            self.expand_folder_level(level, row, path, true, cx);
+        }
+    }
+
+    /// Enter: the highlighted folder opens where the click setting says; a file opens.
     pub(in crate::workspace) fn folder_menu_confirm(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((level, row)) = self
-            .folder_menu
-            .as_ref()
-            .and_then(|menu| menu.highlighted)
+        let Some((level, row)) = self.folder_menu.as_ref().and_then(|menu| menu.highlighted)
         else {
             return;
         };
@@ -554,7 +971,11 @@ impl Workspace {
             return;
         };
         match action {
-            SidebarAction::FolderInMenu(path) => self.expand_folder_level(level, path, cx),
+            SidebarAction::FolderInMenu(path) => {
+                // Enter opens the folder here, as Windows does, whatever a left click is set to.
+                self.close_folder_menu(window, cx);
+                self.navigate_active(path, window, cx);
+            }
             SidebarAction::OpenFile(path) => {
                 self.close_folder_menu(window, cx);
                 self.run_sidebar_action(SidebarAction::OpenFile(path), window, cx);
@@ -563,20 +984,181 @@ impl Workspace {
         }
     }
 
-    /// The menu must be drawn from the owner's render, as every popup is.
+    /// A letter or digit: finds the next row in the keys' column whose name starts with it, as a
+    /// Windows menu's type-ahead does. Any key shows the row that is on.
+    fn folder_menu_letter(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = event.keystroke.modifiers;
+        if mods.control || mods.alt || mods.platform || mods.function {
+            return;
+        }
+        let mut chars = event.keystroke.key_char.as_deref().unwrap_or_default().chars();
+        let (Some(typed), None) = (chars.next(), chars.next()) else {
+            return;
+        };
+        if !typed.is_alphanumeric() {
+            return;
+        }
+        cx.stop_propagation();
+        let Some(menu) = self.folder_menu.as_mut() else {
+            return;
+        };
+        let level = menu
+            .highlighted
+            .map_or(0, |(level, _)| level)
+            .min(menu.levels.len().saturating_sub(1));
+        let from = menu.highlighted.map_or(usize::MAX, |(_, row)| row);
+        let labels: Vec<SharedString> = menu
+            .levels
+            .get(level)
+            .map(|level| level.items.iter().map(|(label, _)| label.clone()).collect())
+            .unwrap_or_default();
+        if let Some(row) = next_by_letter(&labels, from, typed) {
+            menu.highlighted = Some((level, row));
+            cx.notify();
+        }
+    }
+
+    /// Shift went down or up while the pointer rested: once the rest's delay has run out again,
+    /// the file row under the pointer shows or hides its preview as the new state asks. A preview
+    /// already read is kept; only showing or hiding waits.
+    fn folder_menu_shift(&mut self, shift: bool, cx: &mut Context<Self>) {
+        let Some(menu) = self.folder_menu.as_mut() else {
+            return;
+        };
+        if menu.shift_down == shift {
+            return;
+        }
+        menu.shift_down = shift;
+        let Some((level, ix)) = menu.pointer else {
+            return;
+        };
+        if !matches!(
+            menu.levels.get(level).and_then(|level| level.items.get(ix)),
+            Some((_, SidebarAction::OpenFile(_)))
+        ) {
+            return;
+        }
+        menu.hover_task = None;
+        let (menu_id, generation) = (menu.id, menu.generation);
+        menu.hover_task = Some((
+            (level, ix),
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PREVIEW_DELAY).await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(menu) = this.folder_menu.as_ref() else {
+                        return;
+                    };
+                    if menu.id != menu_id
+                        || menu.generation != generation
+                        || menu.pointer != Some((level, ix))
+                    {
+                        return;
+                    }
+                    let path = match menu
+                        .levels
+                        .get(level)
+                        .and_then(|level| level.items.get(ix))
+                    {
+                        Some((_, SidebarAction::OpenFile(path))) => path.clone(),
+                        _ => return,
+                    };
+                    let shift = menu.shift_down;
+                    let settings = menu_settings(cx);
+                    if previews_on(settings.preview, settings.preview_shift, shift) {
+                        this.show_folder_preview(level, ix, path, cx);
+                    } else {
+                        this.close_folder_preview(level, ix, cx);
+                    }
+                });
+            }),
+        ));
+    }
+
+    /// Puts `path` where a folder click names: in the active tab, or a new one at the end.
+    fn open_folder(
+        &mut self,
+        path: PathBuf,
+        target: TabTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            TabTarget::Current => self.navigate_active(path, window, cx),
+            TabTarget::New => {
+                let at = self.tabs.len();
+                self.open_folder_tab(path, at, true, window, cx);
+            }
+            TabTarget::None => {}
+        }
+    }
+
+    /// The menu must be drawn from the owner's render, as every popup is. The first column is a
+    /// popup at the click; each later one is a popup beside the row of the column before it, using
+    /// that column's actual window and the row's actual place (after scrolling and any shift up).
     pub(in crate::workspace) fn render_folder_menu(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let (position, levels) = {
+            let menu = self.folder_menu.as_ref()?;
+            (menu.position, menu.levels.len())
+        };
+        let at = crate::popup::to_screen(window, position);
         {
             let menu = self.folder_menu.as_mut()?;
-            let at = crate::popup::to_screen(window, menu.position);
-            menu.popup.ensure(
+            let group = menu.group.clone();
+            let level0 = menu.levels.get_mut(0)?;
+            level0.popup.ensure_keyed_in(
+                &group,
+                0,
                 || crate::popup::Anchor::At(at.0, at.1),
-                Self::folder_menu_popup,
-                Self::folder_menu_panel,
-                |this, window, cx| this.close_folder_menu(window, cx),
+                Self::folder_level_slot,
+                Self::folder_level_panel,
+                Self::close_folder_menu,
+                window,
+                cx,
+            );
+        }
+        for level in 1..levels {
+            // Where the row that opened this column is in the column before's window. Before
+            // that column is open there is nothing to hang beside: this waits for the next frame.
+            // The parent is the column immediately before, never the one before that: once a
+            // column flipped left, the next one is placed off *its* window.
+            let beside = {
+                let Some(menu) = self.folder_menu.as_ref() else {
+                    break;
+                };
+                let Some(parent_level) = menu.levels.get(level - 1) else {
+                    break;
+                };
+                (
+                    parent_level.popup.state().map(Rc::downgrade),
+                    Rc::clone(&parent_level.rows),
+                    parent_level.opened_row,
+                )
+            };
+            let (Some(parent), rows, Some(row)) = beside else {
+                break;
+            };
+            let Some(menu) = self.folder_menu.as_mut() else {
+                break;
+            };
+            let group = menu.group.clone();
+            let Some(level_slot) = menu.levels.get_mut(level) else {
+                break;
+            };
+            level_slot.popup.ensure_keyed_in(
+                &group,
+                level,
+                || crate::popup::Anchor::Beside {
+                    parent,
+                    row: Rc::new(move || rows.borrow().get(row).copied().flatten()),
+                    pad: theme::s_4(),
+                },
+                Self::folder_level_slot,
+                Self::folder_level_panel,
+                Self::close_folder_menu,
                 window,
                 cx,
             );
@@ -609,15 +1191,21 @@ impl Workspace {
                 .on_action(cx.listener(|this, _: &MenuLeft, window, cx| {
                     this.folder_menu_back(window, cx);
                 }))
-                .on_action(cx.listener(|this, _: &MenuRight, window, cx| {
-                    this.folder_menu_confirm(window, cx);
+                .on_action(cx.listener(|this, _: &MenuRight, _, cx| {
+                    this.folder_menu_right(cx);
                 }))
                 .on_action(cx.listener(|this, _: &MenuConfirm, window, cx| {
                     this.folder_menu_confirm(window, cx);
                 }))
                 .on_action(cx.listener(|this, _: &MenuDismiss, window, cx| {
-                    this.close_folder_menu(window, cx);
+                    this.folder_menu_escape(window, cx);
                 }))
+                .on_key_down(cx.listener(Self::folder_menu_letter))
+                .on_modifiers_changed(cx.listener(
+                    |this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                        this.folder_menu_shift(event.modifiers.shift, cx);
+                    },
+                ))
                 .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     this.close_folder_menu(window, cx);
                 }))
@@ -625,211 +1213,281 @@ impl Workspace {
         )
     }
 
-    /// The menu's panel: one column a folder, side by side, as the mod's cascading menu. Resting
-    /// on a folder row opens the next column; a file row closes the columns past it; pressing a
-    /// row opens the folder.
-    fn folder_menu_panel(
+    /// One column's panel: the folder's rows. A rest on a folder row opens the next column; a file
+    /// row closes the columns past it and shows its preview; pressing a row opens the folder where
+    /// the click settings say. The arrows are on every folder row, whether or not a rest opens
+    /// the column, and the rows that opened the open columns stay lit.
+    fn folder_level_panel(
         &mut self,
+        level: usize,
         max_h: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let settings = menu_settings(cx);
         let menu = self.folder_menu.as_ref()?;
-        let owner = menu.popup.owner();
+        let level_data = menu.levels.get(level)?;
+        let owner = level_data.popup.owner();
         let highlighted = menu.highlighted;
-        let (hover_opens, previews) = menu_settings(cx);
-        let mut columns: Vec<AnyElement> = Vec::with_capacity(menu.levels.len());
-        for (level_ix, level) in menu.levels.iter().enumerate() {
-            let actions: Vec<SidebarAction> = level
-                .items
-                .iter()
-                .map(|(_, action)| action.clone())
-                .collect();
-            let icons = self.history_row_icons(&actions, window, cx);
-            let mut rows: Vec<AnyElement> = Vec::with_capacity(level.items.len());
-            for (ix, (label, action)) in level.items.iter().enumerate() {
-                let action = action.clone();
-                let enabled = self.menu_row_enabled(&action);
-                let shell_icon = icons.get(ix).cloned().flatten();
-                let row_path = match &action {
-                    SidebarAction::OpenFile(path) | SidebarAction::FolderInMenu(path) => {
-                        Some(path.display().to_string())
-                    }
-                    _ => None,
-                };
-                // A folder row opens its column; a file row shows its preview and closes the
-                // columns past it. A rest on either does that after its delay, when the settings
-                // allow it; the loading row does neither.
-                let opens = matches!(action, SidebarAction::FolderInMenu(_));
-                let hovers: Option<RowHover> = match &action {
-                    SidebarAction::FolderInMenu(path) if hover_opens => {
-                        Some(RowHover::Folder(path.clone()))
-                    }
-                    SidebarAction::OpenFile(path) if previews => Some(RowHover::File(path.clone())),
-                    _ => None,
-                };
-                // Hover off: the folder row's own button opens its column, as it did before.
-                let open_path = match &action {
-                    SidebarAction::FolderInMenu(path) if !hover_opens => Some(path.clone()),
-                    _ => None,
-                };
-                let glyph = if shell_icon.is_some() {
-                    None
-                } else {
-                    menu_glyph(&action)
-                };
-                let lit = highlighted == Some((level_ix, ix));
-                let group: SharedString = format!("folder-menu-row-{level_ix}-{ix}").into();
-                rows.push(
+        let opened_row = level_data.opened_row;
+        let actions: Vec<SidebarAction> = level_data
+            .items
+            .iter()
+            .map(|(_, action)| action.clone())
+            .collect();
+        let icons = self.history_row_icons(&actions, window, cx);
+        let rows_cell = Rc::clone(&level_data.rows);
+        {
+            let mut drawn = rows_cell.borrow_mut();
+            if drawn.len() != level_data.items.len() {
+                drawn.resize(level_data.items.len(), None);
+            }
+        }
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(level_data.items.len());
+        for (ix, (label, action)) in level_data.items.iter().enumerate() {
+            let action = action.clone();
+            let enabled = self.menu_row_enabled(&action);
+            let shell_icon = icons.get(ix).cloned().flatten();
+            let row_path = match &action {
+                SidebarAction::OpenFile(path) | SidebarAction::FolderInMenu(path) => {
+                    Some(path.display().to_string())
+                }
+                _ => None,
+            };
+            let hovers: Option<RowHover> = match &action {
+                SidebarAction::FolderInMenu(path) if settings.hover => {
+                    Some(RowHover::Folder(path.clone()))
+                }
+                SidebarAction::OpenFile(path) => Some(RowHover::File(path.clone())),
+                _ => None,
+            };
+            let open_path = match &action {
+                SidebarAction::FolderInMenu(path) => Some(path.clone()),
+                _ => None,
+            };
+            let glyph = if shell_icon.is_some() {
+                None
+            } else {
+                menu_glyph(&action)
+            };
+            let lit = highlighted == Some((level, ix)) || opened_row == Some(ix);
+            let bounds_for_row = Rc::clone(&rows_cell);
+            let row_element = div()
+                .id(("folder-level-item", ix))
+                .a11y_menu_item(
+                    label.clone(),
+                    enabled,
+                    false,
+                    highlighted == Some((level, ix)),
+                )
+                .relative()
+                .h(theme::h_ctl_sm() + theme::s_4())
+                .mx(theme::s_4())
+                .px(theme::s_8())
+                .flex()
+                .items_center()
+                .gap(theme::s_8())
+                .rounded(theme::r_8())
+                .when(lit, |d| d.bg(theme::wash()))
+                .when(!enabled, |d| d.text_color(theme::text_disabled()))
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme::wash())))
+                .child(
                     div()
-                        .id(("folder-menu-item", level_ix * 1000 + ix))
-                        .group(group.clone())
-                        .a11y_menu_item(label.clone(), enabled, false, opens)
-                        .relative()
-                        .h(theme::h_ctl_sm() + theme::s_4())
-                        .mx(theme::s_4())
-                        .px(theme::s_8())
+                        .size(theme::icon())
+                        .flex_none()
                         .flex()
                         .items_center()
-                        .gap(theme::s_8())
-                        .rounded(theme::r_8())
-                        .when(lit, |d| d.bg(theme::wash()))
-                        .when(!enabled, |d| d.text_color(theme::text_disabled()))
-                        .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme::wash())))
-                        .child(
-                            div()
+                        .justify_center()
+                        .children(shell_icon.map(|icon| img(icon.shown()).size(theme::icon())))
+                        .children(glyph.map(|glyph| {
+                            svg()
+                                .path(glyph.path())
                                 .size(theme::icon())
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .children(
-                                    shell_icon.map(|icon| img(icon.shown()).size(theme::icon())),
-                                )
-                                .children(glyph.map(|glyph| {
-                                    svg()
-                                        .path(glyph.path())
-                                        .size(theme::icon())
-                                        .text_color(theme::text_muted())
-                                })),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                        .when_some(open_path, |d, path| {
-                            // Hover off: the row's own button opens the folder's column beside
-                            // this one, shown while the pointer is on the row.
-                            d.child(
-                                div()
-                                    .id(("folder-menu-open", level_ix * 1000 + ix))
-                                    .invisible()
-                                    .group_hover(group, gpui::Styled::visible)
-                                    .size(theme::icon())
-                                    .flex_none()
-                                    .rounded(theme::r_4())
-                                    .border_1()
-                                    .border_color(theme::line())
-                                    .bg(theme::overlay())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::wash_strong()))
-                                    .child(
-                                        svg()
-                                            .path(Icon::ChevronRight.path())
-                                            .size(theme::icon_sm())
-                                            .text_color(theme::text()),
-                                    )
-                                    .on_click(crate::popup::listener_in(
-                                        owner,
-                                        cx,
-                                        move |this, _: &gpui::ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.expand_folder_level(level_ix, path.clone(), cx);
-                                        },
-                                    )),
+                                .text_color(theme::text_muted())
+                        })),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                .when_some(open_path, |d, path| {
+                    // The arrow is there on every folder row: pressing it opens the folder's
+                    // column even when a rest on the row does not.
+                    d.child(
+                        div()
+                            .id(("folder-level-open", ix))
+                            .size(theme::icon())
+                            .flex_none()
+                            .rounded(theme::r_4())
+                            .border_1()
+                            .border_color(theme::line())
+                            .bg(theme::overlay())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::wash_strong()))
+                            .child(
+                                svg()
+                                    .path(Icon::ChevronRight.path())
+                                    .size(theme::icon_sm())
+                                    .text_color(theme::text()),
                             )
-                        })
-                        .when_some(hovers, |d, hover| {
-                            // The mod's Windows menu opens and closes its submenus once the
-                            // pointer has moved onto a row and rested there; its preview shows
-                            // there too. Moving, not resting, arms them: the menu opens under
-                            // the pointer, on the row whose button was pressed, and that row
-                            // must not open anything by itself.
-                            d.on_mouse_move(crate::popup::listener_in(
+                            .on_click(crate::popup::listener_in(
                                 owner,
                                 cx,
-                                move |this, _: &gpui::MouseMoveEvent, _, cx| {
-                                    this.folder_menu_hover(level_ix, ix, hover.clone(), cx);
+                                move |this, _: &gpui::ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.expand_folder_level(level, ix, path.clone(), false, cx);
                                 },
-                            ))
-                            .on_hover(crate::popup::listener_in(
-                                owner,
-                                cx,
-                                move |this, hovered: &bool, _, cx| {
-                                    if !*hovered {
-                                        this.folder_menu_hover_cancel(level_ix, ix, cx);
-                                    }
-                                },
-                            ))
-                        })
-                        .when_some(row_path, |d, path| {
-                            d.tooltip(crate::workspace::tooltip(path))
-                        })
-                        .on_click(crate::popup::listener_in(
-                            owner,
-                            cx,
-                            move |this, e: &gpui::ClickEvent, window, cx| {
-                                if !enabled {
-                                    return;
+                            )),
+                    )
+                })
+                .on_mouse_move(crate::popup::listener_in(owner, cx, {
+                    let hover_for_move = hovers.clone();
+                    move |this, event: &MouseMoveEvent, _, cx| {
+                        let Some(menu) = this.folder_menu.as_mut() else {
+                            return;
+                        };
+                        // The row under the pointer is the menu's current row: Enter opens it
+                        // once the pointer has moved into the last column, and a Shift change
+                        // re-checks this row.
+                        menu.pointer = Some((level, ix));
+                        menu.shift_down = event.modifiers.shift;
+                        menu.highlighted = Some((level, ix));
+                        cx.notify();
+                        if let Some(hover) = &hover_for_move {
+                            let hover = match hover {
+                                RowHover::File(path) => RowHover::File(path.clone()),
+                                other => other.clone(),
+                            };
+                            this.folder_menu_hover(level, ix, hover, cx);
+                        }
+                    }
+                }))
+                .when_some(hovers, |d, _hover| {
+                    // A rest opens a folder's column or shows a file's preview after its delay;
+                    // leaving the row cancels that rest and takes the preview away.
+                    d.on_hover(crate::popup::listener_in(
+                        owner,
+                        cx,
+                        move |this, hovered: &bool, _, cx| {
+                            if !*hovered {
+                                this.folder_menu_hover_cancel(level, ix, cx);
+                            }
+                        },
+                    ))
+                })
+                .when(matches!(action, SidebarAction::FolderInMenu(_)), |d| {
+                    let path = match &action {
+                        SidebarAction::FolderInMenu(path) => path.clone(),
+                        _ => return d,
+                    };
+                    d.on_mouse_down(
+                        MouseButton::Middle,
+                        crate::popup::listener_in(owner, cx, {
+                            let path = path.clone();
+                            move |this, _: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                let target = tab_target(menu_settings(cx).middle);
+                                if target != TabTarget::None {
+                                    this.close_folder_menu(window, cx);
+                                    this.open_folder(path.clone(), target, window, cx);
                                 }
+                            }
+                        }),
+                    )
+                    .on_click(crate::popup::listener_in(owner, cx, {
+                        let path = path.clone();
+                        move |this, _: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            if !enabled {
+                                return;
+                            }
+                            let target = tab_target(menu_settings(cx).click);
+                            if target != TabTarget::None {
                                 this.close_folder_menu(window, cx);
-                                match &action {
-                                    SidebarAction::FolderInMenu(path) => {
-                                        let at = this.tabs.len();
-                                        this.open_folder_tab(path.clone(), at, true, window, cx);
-                                    }
-                                    SidebarAction::OpenFile(path) if e.modifiers().shift => {
-                                        this.run_sidebar_action(
-                                            SidebarAction::RevealFile(path.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                    _ => this.run_sidebar_action(action.clone(), window, cx),
-                                }
-                            },
-                        ))
-                        .into_any_element(),
-                );
-            }
-            columns.push(
+                                this.open_folder(path.clone(), target, window, cx);
+                            }
+                        }
+                    }))
+                })
+                .when(matches!(action, SidebarAction::OpenFile(_)), |d| {
+                    let path = match &action {
+                        SidebarAction::OpenFile(path) => path.clone(),
+                        _ => return d,
+                    };
+                    d.on_click(crate::popup::listener_in(owner, cx, {
+                        move |this, e: &gpui::ClickEvent, window, cx| {
+                            if !enabled {
+                                return;
+                            }
+                            this.close_folder_menu(window, cx);
+                            if e.modifiers().shift {
+                                this.run_sidebar_action(
+                                    SidebarAction::RevealFile(path.clone()),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.run_sidebar_action(
+                                    SidebarAction::OpenFile(path.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    }))
+                })
+                .when_some(row_path, |d, path| {
+                    d.tooltip(crate::workspace::tooltip(path))
+                })
+                .into_any_element();
+            rows.push(
+                // The row's own place, for the column that hangs beside it: measured as it is
+                // drawn (scrolling moves it), not counted from the row's number.
                 div()
-                    .id(("folder-menu-column", level_ix))
-                    .w(crate::theme::scaled_px(COLUMN_W))
-                    .flex_none()
-                    .max_h(max_h)
-                    .overflow_y_scroll()
-                    .py(theme::s_4())
-                    .children(rows)
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(bounds) = bounds.first() {
+                            let mut drawn = bounds_for_row.borrow_mut();
+                            if let Some(slot) = drawn.get_mut(ix) {
+                                *slot = Some(*bounds);
+                            }
+                        }
+                    })
+                    .child(row_element)
                     .into_any_element(),
             );
         }
-        Some(
-            div()
-                .id("folder-contents-menu")
-                .role(gpui::Role::Menu)
-                .occlude()
-                .flex()
-                .flex_row()
-                .max_h(max_h)
-                .rounded(theme::r_12())
-                .bg(theme::overlay())
-                .shadow(theme::elev_menu())
-                .ui_font()
-                .text_size(theme::fs_14())
-                .children(columns)
-                .into_any_element(),
-        )
+        let column = div()
+            .id(("folder-level", level))
+            .role(gpui::Role::Menu)
+            .occlude()
+            .flex()
+            .flex_col()
+            .min_w(crate::theme::scaled_px(COLUMN_MIN_W))
+            .max_w(crate::theme::scaled_px(COLUMN_MAX_W))
+            .max_h(max_h)
+            .overflow_y_scroll()
+            .py(theme::s_4())
+            .rounded(theme::r_12())
+            .bg(theme::overlay())
+            .shadow(theme::elev_menu())
+            .ui_font()
+            .text_size(theme::fs_14())
+            .text_color(theme::text())
+            .children(rows)
+            // A wheel over the column moves its rows: the column after it and the preview follow
+            // the row they hang beside, not the place it had before the scroll.
+            .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
+                if let Some(menu) = this.folder_menu.as_ref() {
+                    menu.group.refresh(cx);
+                }
+            }))
+            // Its own fade, as the sidebar's menu has one.
+            .with_animation(
+                gpui::ElementId::Name(format!("folder-level-{level}").into()),
+                crate::motion::menu_enter(),
+                crate::motion::fade_in,
+            );
+        Some(column.into_any_element())
     }
 }
 
@@ -851,23 +1509,31 @@ enum PreviewRead {
 }
 
 /// Reads what the preview shows of `path`: the picture brought into [`PREVIEW_MAX_W`] by
-/// [`PREVIEW_MAX_H`], the first lines of a text, or nothing but the size. Background thread.
+/// [`PREVIEW_MAX_H`] (Windows' thumbnail when the decoder can't read it), the first lines of a
+/// text, or nothing but the size. Background thread.
 fn read_preview(path: &Path) -> PreviewRead {
     let bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if PREVIEW_IMAGE_TYPES.contains(&ext.as_str())
-        && let Ok(picture) = image::open(path)
-    {
-        let size = (picture.width(), picture.height());
-        let shown = picture.thumbnail(PREVIEW_MAX_W as u32, PREVIEW_MAX_H as u32);
-        return PreviewRead::Image {
-            rgba: shown.to_rgba8(),
-            size,
-            bytes,
-        };
+    let ext = extension(path);
+    if PREVIEW_IMAGE_TYPES.contains(&ext.as_str()) {
+        if let Ok(picture) = image::open(path) {
+            let size = (picture.width(), picture.height());
+            let shown = picture.thumbnail(PREVIEW_INNER_W as u32, PREVIEW_MAX_H as u32);
+            return PreviewRead::Image {
+                rgba: shown.to_rgba8(),
+                size,
+                bytes,
+            };
+        }
+        // A picture the build's decoder doesn't know (heic, avif...): Windows may have one.
+        if let Some((rgba, width, height)) = shell_thumbnail(path)
+            && let Some(rgba) = image::RgbaImage::from_raw(width, height, rgba)
+        {
+            return PreviewRead::Image {
+                rgba,
+                size: (width, height),
+                bytes,
+            };
+        }
     }
     if PREVIEW_TEXT_TYPES.contains(&ext.as_str()) {
         let mut head = Vec::new();
@@ -889,7 +1555,47 @@ fn read_preview(path: &Path) -> PreviewRead {
             };
         }
     }
+    // Anything else Windows draws a thumbnail of (a video's frame, a PDF's first page, a font):
+    // the mod falls back to the shell's thumbnail where it has no picture of its own.
+    if let Some((rgba, width, height)) = shell_thumbnail(path)
+        && let Some(rgba) = image::RgbaImage::from_raw(width, height, rgba)
+    {
+        return PreviewRead::Image {
+            rgba,
+            size: (width, height),
+            bytes,
+        };
+    }
     PreviewRead::Info { bytes }
+}
+
+/// `path`'s extension, lowercased.
+fn extension(path: &Path) -> String {
+    path.extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Windows' thumbnail of `path`, fitted within [`PREVIEW_INNER_W`], as straight RGBA with its
+/// size. Made in the thumbnail host, as every shell thumbnail is (`thumb_host.rs`). No Windows,
+/// no thumbnail: the other platforms' previews read their files themselves.
+#[cfg(windows)]
+fn shell_thumbnail(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    let max_side = PREVIEW_INNER_W as u32;
+    let thumbnail = if extension(path) == "pdf" {
+        crate::thumb_host::pdf_thumbnail(path, max_side)
+    } else {
+        crate::thumb_host::video_thumbnail(path, max_side)
+    };
+    thumbnail
+        .ok()
+        .flatten()
+        .map(|thumb| (thumb.rgba, thumb.width, thumb.height))
+}
+
+#[cfg(not(windows))]
+fn shell_thumbnail(_path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    None
 }
 
 /// The head of a file as text, and the encoding it was in: UTF-16 with its BOM, else UTF-8
@@ -939,9 +1645,8 @@ struct FolderPreview {
     path: PathBuf,
     popup: crate::popup::Single,
     content: PreviewContent,
-    /// The pointer has rested long enough (`PREVIEW_DELAY`): drawn from now on.
-    ready: bool,
-    /// Which hover this is: a later one throws away an earlier read's answer.
+    /// Which hover this is: a later one throws away an earlier read's answer, even one from a
+    /// menu before this (the numbers come from one counter for every menu).
     epoch: u64,
 }
 
@@ -993,5 +1698,103 @@ fn loading_level(path: PathBuf) -> FolderLevel {
             t!("history.loading").into_owned().into(),
             SidebarAction::HistoryEmpty(HistoryList::Files),
         )],
+        popup: crate::popup::Single::new(),
+        opened_row: None,
+        rows: Rc::new(RefCell::new(vec![None])),
+        read: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_mode_follows_the_file_list_or_forces_it() {
+        assert!(shows_hidden(0, true));
+        assert!(!shows_hidden(0, false));
+        assert!(!shows_hidden(1, true));
+        assert!(shows_hidden(2, false));
+    }
+
+    #[test]
+    fn clicks_open_where_the_settings_say() {
+        assert_eq!(tab_target(0), TabTarget::Current);
+        assert_eq!(tab_target(1), TabTarget::New);
+        assert_eq!(tab_target(2), TabTarget::None);
+        assert_eq!(tab_target(9), TabTarget::None);
+    }
+
+    #[test]
+    fn preview_needs_the_master_switch_and_shift_as_the_setting_says() {
+        // The master switch off: never, whatever Shift says.
+        assert!(!previews_on(false, false, false));
+        assert!(!previews_on(false, false, true));
+        assert!(!previews_on(false, true, false));
+        assert!(!previews_on(false, true, true));
+        // Default: a rest shows it; Shift hides it.
+        assert!(previews_on(true, false, false));
+        assert!(!previews_on(true, false, true));
+        // "Hold Shift": only while Shift is down.
+        assert!(!previews_on(true, true, false));
+        assert!(previews_on(true, true, true));
+    }
+
+    #[test]
+    fn a_cut_keeps_only_rows_that_still_exist() {
+        let items = [5, 3, 2];
+        assert_eq!(kept_row(Some((0, 4)), &items, 2), Some((0, 4)));
+        assert_eq!(kept_row(Some((0, 5)), &items, 2), None, "row gone");
+        assert_eq!(kept_row(Some((2, 0)), &items, 2), None, "column gone");
+        assert_eq!(kept_row(Some((1, 2)), &items, 1), None, "cut below it");
+        assert_eq!(kept_row(None, &items, 2), None);
+    }
+
+    #[test]
+    fn the_highlight_falls_back_to_the_row_that_opened_the_last_column() {
+        let items = [5, 3, 2];
+        let opened = [Some(4), Some(1), Some(0)];
+        // Still there: untouched.
+        assert_eq!(
+            highlight_after_cut(Some((0, 2)), &items, &opened, 2),
+            Some((0, 2))
+        );
+        // Cut with it: the row of the column before that opened the last kept one.
+        assert_eq!(
+            highlight_after_cut(Some((2, 1)), &items, &opened, 2),
+            Some((1, 4))
+        );
+        // A row that went with a reload: same fallback.
+        assert_eq!(
+            highlight_after_cut(Some((0, 9)), &items, &opened, 2),
+            Some((1, 4))
+        );
+        // Down to the first column: its first row.
+        assert_eq!(
+            highlight_after_cut(Some((2, 1)), &items, &opened, 1),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn type_ahead_finds_the_next_row_and_wraps() {
+        let labels: [SharedString; 4] =
+            ["Alpha".into(), "beta".into(), "Gamma".into(), "apple".into()];
+        assert_eq!(next_by_letter(&labels, 0, 'a'), Some(3));
+        assert_eq!(next_by_letter(&labels, 3, 'a'), Some(0));
+        assert_eq!(next_by_letter(&labels, usize::MAX, 'a'), Some(0));
+        assert_eq!(next_by_letter(&labels, 0, 'b'), Some(1));
+        assert_eq!(next_by_letter(&labels, 0, 'z'), None);
+        assert_eq!(next_by_letter(&[], 0, 'a'), None);
+    }
+
+    #[test]
+    fn menu_and_preview_numbers_do_not_repeat() {
+        let a = next_number(&NEXT_MENU);
+        let b = next_number(&NEXT_MENU);
+        let p = next_number(&NEXT_PREVIEW);
+        let q = next_number(&NEXT_PREVIEW);
+        assert_ne!(a, b);
+        assert_ne!(p, q);
     }
 }

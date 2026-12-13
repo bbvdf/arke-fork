@@ -13,8 +13,8 @@
 //! - at a point (a right-click): below and right of it, flipped up or left only where it doesn't
 //!   fit the work area, then kept inside it ([`place_at`]);
 //! - beside a submenu row: on the side its parent level opened to, otherwise on the other side of
-//!   that level, never past the levels further out; if neither side fits it covers its parent,
-//!   as in Windows ([`place_beside`]);
+//!   that level, where it covers its parent (and the levels past it, if it is wider), as in
+//!   Windows ([`place_beside`]);
 //! - under a control (a dropdown): below it, or above when it doesn't fit ([`place_below`]).
 //!
 //! The owner keeps the menu state; a popup's content is drawn from it on every frame, so rows
@@ -150,10 +150,11 @@ pub(crate) fn place_at(at: (i32, i32), size: (i32, i32), work: ScreenRect) -> Sc
 }
 
 /// A submenu beside its parent level `parent`, its first row at `row_top`: on the side the parent
-/// opened to (`left`), overlapping it by `overlap`; on the other side of the parent when that
-/// doesn't fit `work`, never past the levels further out. When neither fits, it takes the side with
-/// more room and is kept inside, covering the parent as in Windows. Shifted up when it would run
-/// past the bottom. Returns the place and whether it opens to the left.
+/// opened to (`left`), overlapping it by `overlap`; on the other side when that doesn't fit `work`,
+/// where it covers its parent level — and, wider than they are, the levels past it, as a Windows
+/// submenu does. When neither side fits, it takes the one with more room and is kept inside,
+/// shifted up when it would run past the bottom. Returns the place and whether it opens to the
+/// left.
 pub(crate) fn place_beside(
     parent: ScreenRect,
     row_top: i32,
@@ -248,12 +249,36 @@ pub enum Anchor {
 pub struct Group(Rc<RefCell<Vec<AnyWindowHandle>>>);
 
 impl Group {
-    /// Redraws every popup of the group, after the current update.
+    /// Tests: the popups it would refresh, open and closed alike.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn windows(&self) -> Vec<AnyWindowHandle> {
+        self.0.borrow().clone()
+    }
+
+    /// Redraws every popup of the group, after the current update, and forgets the popups that
+    /// have closed since: a menu that stays open opens and closes submenus all along, so without
+    /// this its group would keep a handle for every one of them and go through them all on every
+    /// refresh.
     pub fn refresh(&self, cx: &mut App) {
         let windows = self.0.borrow().clone();
+        let handles = Rc::clone(&self.0);
         cx.defer(move |cx| {
-            for window in windows {
-                let _ = window.update(cx, |_, window, _| window.refresh());
+            let mut closed = false;
+            for window in &windows {
+                // A popup that is being updated right now (it is drawing) fails here too, so this
+                // failing doesn't say the window is gone: a window that is open, that one
+                // included, is still in `App::windows`.
+                if window.update(cx, |_, window, _| window.refresh()).is_err() {
+                    closed = true;
+                }
+            }
+            if closed {
+                let still_open = cx.windows();
+                // Borrowed somewhere else right now (the caller's business): a later refresh
+                // forgets them instead.
+                if let Ok(mut known) = handles.try_borrow_mut() {
+                    known.retain(|window| still_open.contains(window));
+                }
             }
         });
     }
@@ -816,7 +841,35 @@ impl Single {
             .ok()
             .flatten()
         });
-        self.open_once(anchor, slot, content, true, close, window, cx);
+        self.open_once(&Group::default(), anchor, slot, content, true, close, window, cx);
+    }
+
+    /// [`Self::ensure`] in a [`Group`] of popups that redraw together (a menu and its submenus):
+    /// when one is placed or moved, the others redraw and place themselves off its new window.
+    pub fn ensure_in<T: 'static>(
+        &mut self,
+        group: &Group,
+        anchor: impl FnOnce() -> Anchor,
+        slot: fn(&mut T) -> Option<&mut Self>,
+        content: fn(&mut T, Pixels, &mut Window, &mut Context<T>) -> Option<AnyElement>,
+        close: fn(&mut T, &mut Window, &mut Context<T>),
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) {
+        let serial = self.serial;
+        let this = cx.weak_entity();
+        let content: Content = Rc::new(move |max_h, window, cx| {
+            this.update(cx, |owner, cx| {
+                if slot(owner).is_some_and(|single| single.serial == serial) {
+                    content(owner, max_h, window, cx)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+        });
+        self.open_once(group, anchor, slot, content, true, close, window, cx);
     }
 
     /// [`Self::ensure`] for a panel built elsewhere and handed over in `content`, which doesn't
@@ -830,7 +883,52 @@ impl Single {
         window: &mut Window,
         cx: &mut Context<T>,
     ) {
-        self.open_once(anchor, slot, content, false, close, window, cx);
+        self.open_once(&Group::default(), anchor, slot, content, false, close, window, cx);
+    }
+
+    /// [`Self::ensure`] for a menu of several popups (a level and its columns), where `slot` and
+    /// `content` take `key` to tell the level apart: a `fn` pointer can't hold the level, and each
+    /// level is its own popup with its own window. The folder contents menu's columns are these.
+    pub fn ensure_keyed<T: 'static>(
+        &mut self,
+        key: usize,
+        anchor: impl FnOnce() -> Anchor,
+        slot: fn(&mut T, usize) -> Option<&mut Self>,
+        content: fn(&mut T, usize, Pixels, &mut Window, &mut Context<T>) -> Option<AnyElement>,
+        close: fn(&mut T, &mut Window, &mut Context<T>),
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) {
+        self.ensure_keyed_in(&Group::default(), key, anchor, slot, content, close, window, cx);
+    }
+
+    /// [`Self::ensure_keyed`] in a [`Group`] of popups that redraw together: a column and its
+    /// subcolumns follow each other's window as rows scroll or a panel grows.
+    pub fn ensure_keyed_in<T: 'static>(
+        &mut self,
+        group: &Group,
+        key: usize,
+        anchor: impl FnOnce() -> Anchor,
+        slot: fn(&mut T, usize) -> Option<&mut Self>,
+        content: fn(&mut T, usize, Pixels, &mut Window, &mut Context<T>) -> Option<AnyElement>,
+        close: fn(&mut T, &mut Window, &mut Context<T>),
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) {
+        let serial = self.serial;
+        let this = cx.weak_entity();
+        let content: Content = Rc::new(move |max_h, window, cx| {
+            this.update(cx, |owner, cx| {
+                if slot(owner, key).is_some_and(|single| single.serial == serial) {
+                    content(owner, key, max_h, window, cx)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+        });
+        self.open_once_keyed(group, key, anchor, slot, content, true, close, window, cx);
     }
 
     /// This menu's number, different for every menu.
@@ -840,6 +938,7 @@ impl Single {
 
     fn open_once<T: 'static>(
         &mut self,
+        group: &Group,
         anchor: impl FnOnce() -> Anchor,
         slot: fn(&mut T) -> Option<&mut Self>,
         content: Content,
@@ -857,6 +956,7 @@ impl Single {
         }
         self.opening = true;
         let (serial, owner, anchor) = (self.serial, window.window_handle(), anchor());
+        let group = group.clone();
         let this = cx.weak_entity();
         // Not now: the popup draws its content as it opens, which may read the owner.
         App::defer(cx, move |cx| {
@@ -871,7 +971,7 @@ impl Single {
             let state = open(
                 owner,
                 anchor,
-                &Group::default(),
+                &group,
                 content,
                 dismiss,
                 reads_owner,
@@ -886,6 +986,61 @@ impl Single {
                 // The owner draws again and learns the popup's window: closing the menu later
                 // redraws that window so it goes, even if nothing else made the owner draw in
                 // between (a settings dropdown stayed open after a click beside it).
+                cx.notify();
+            });
+        });
+    }
+
+    /// [`Self::open_once`] with the level `key` that [`Self::ensure_keyed`]'s `slot` and `content`
+    /// take: the level's own popup window.
+    fn open_once_keyed<T: 'static>(
+        &mut self,
+        group: &Group,
+        key: usize,
+        anchor: impl FnOnce() -> Anchor,
+        slot: fn(&mut T, usize) -> Option<&mut Self>,
+        content: Content,
+        reads_owner: bool,
+        close: fn(&mut T, &mut Window, &mut Context<T>),
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) {
+        if self.watch.is_empty() {
+            self.owner = Some(window.window_handle());
+            self.watch = close_with_window(window, cx, close);
+        }
+        if self.state.is_some() || self.opening || self.failed {
+            return;
+        }
+        self.opening = true;
+        let (serial, owner, anchor) = (self.serial, window.window_handle(), anchor());
+        let group = group.clone();
+        let this = cx.weak_entity();
+        // Not now: the popup draws its content as it opens, which may read the owner.
+        App::defer(cx, move |cx| {
+            let dismiss: Dismiss = {
+                let this = this.clone();
+                Rc::new(move |cx| {
+                    let _ = owner.update(cx, |_, window, cx| {
+                        this.update(cx, |owner, cx| close(owner, window, cx))
+                    });
+                })
+            };
+            let state = open(
+                owner,
+                anchor,
+                &group,
+                content,
+                dismiss,
+                reads_owner,
+                cx,
+            );
+            let _ = this.update(cx, |owner, cx| {
+                if let Some(single) = slot(owner, key).filter(|single| single.serial == serial) {
+                    single.opening = false;
+                    single.failed = state.is_none();
+                    single.state = state;
+                }
                 cx.notify();
             });
         });
@@ -1106,6 +1261,10 @@ pub fn open_popups(cx: &App) -> Vec<gpui::WindowHandle<PopupView>> {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
+    use gpui::{AnyWindowHandle, IntoElement as _, TestAppContext, VisualTestContext, div};
+
     use super::{Monitor, ScreenRect, monitor_at, place_at, place_below, place_beside};
 
     const WORK: ScreenRect = ScreenRect::new(0, 0, 1920, 1040);
@@ -1192,6 +1351,32 @@ mod tests {
     }
 
     #[test]
+    fn a_short_parent_a_tall_child_and_a_short_grandchild_follow_their_own_windows() {
+        // The screenshot's shape: a short first column at the right edge, a very tall second
+        // column that must flip left and shift up, and a short third column off that tall one.
+        let parent = ScreenRect::new(1700, 100, 220, 80);
+        let (child, child_left) = place_beside(parent, 120, (220, 1000), WORK, false, 2);
+        assert!(child_left, "no room right of the short parent");
+        assert_eq!(
+            child,
+            ScreenRect::new(1482, 40, 220, 1000),
+            "left of the parent and shifted up to fit"
+        );
+        // The grandchild hangs off the tall column's *actual* place (1482..1702, top 40), not
+        // off the parent's, and its row is measured after that column shifted up.
+        let (grandchild, grandchild_left) =
+            place_beside(child, child.top + 400, (220, 140), WORK, child_left, 2);
+        assert!(grandchild_left);
+        assert_eq!(
+            grandchild,
+            ScreenRect::new(1264, 440, 220, 140),
+            "flush with the tall column's left edge"
+        );
+        assert_eq!(grandchild.right, child.left + 2);
+        assert_ne!(grandchild.right, parent.left + 2);
+    }
+
+    #[test]
     fn a_submenu_going_left_turns_right_at_the_left_edge() {
         let parent = ScreenRect::new(100, 300, 240, 400);
         let (rect, left) = place_beside(parent, 320, (240, 300), WORK, true, 2);
@@ -1215,6 +1400,48 @@ mod tests {
         let parent = ScreenRect::new(400, 600, 240, 400);
         let (rect, _) = place_beside(parent, 900, (240, 300), WORK, false, 2);
         assert_eq!(rect.bottom, WORK.bottom);
+    }
+
+    /// A menu that stays open opens and closes submenus all along. Its group must not keep the
+    /// handles of the popups that closed (every refresh would go through them), and must keep the
+    /// one that is being updated right now: that popup can't be borrowed then, but it is open.
+    #[gpui::test]
+    fn a_group_forgets_the_popups_that_closed(cx: &mut TestAppContext) {
+        let group = super::Group::default();
+        let content: super::Content = Rc::new(|_, _, _| Some(div().into_any_element()));
+        let dismiss: super::Dismiss = Rc::new(|_| {});
+        let cx = cx.add_empty_window();
+        let owner: AnyWindowHandle = cx.update(|window, _| window.window_handle());
+        let open_at = |cx: &mut gpui::App, x: i32| {
+            super::open(
+                owner,
+                super::Anchor::At(x, 100),
+                &group,
+                content.clone(),
+                dismiss.clone(),
+                false,
+                cx,
+            )
+        };
+        let first = cx.cx.update(|cx| open_at(cx, 100)).expect("a popup opened");
+        let second = cx.cx.update(|cx| open_at(cx, 300)).expect("a popup opened");
+        assert_eq!(group.windows().len(), 2, "both popups are kept");
+
+        let closed = second.window().expect("the second popup has a window");
+        cx.cx
+            .update(|cx| closed.update(cx, |_, window, _| window.remove_window()))
+            .expect("the second popup is open");
+
+        // Refreshed from inside the first popup's own update: it is on the update stack then, so
+        // it fails to update, while it still is one of the app's windows.
+        let kept = first.window().expect("the first popup has a window");
+        let mut popup = VisualTestContext::from_window(kept, &cx.cx);
+        popup.update(|_, cx| group.refresh(cx));
+        assert_eq!(
+            group.windows(),
+            vec![kept],
+            "the popup that closed is forgotten, the one being drawn stays"
+        );
     }
 
     #[test]

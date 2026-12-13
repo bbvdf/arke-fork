@@ -62,13 +62,12 @@ pub(super) use tabs::tab_layout_button;
 pub(super) use tiles::TILE_LIFT;
 pub(super) use tree::place_default_name;
 
-/// A list of the history menu (`workspace/sidebar/menu.rs`), opened in place of the menu it was
-/// picked from; `Back` brings that menu back.
+/// A list of the history menu (`workspace/sidebar/menu.rs`), opened beside the menu it hangs
+/// off. The history is two levels: the button's menu and one of these lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HistoryList {
     Tabs,
     Files,
-    Back,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

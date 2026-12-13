@@ -54,6 +54,7 @@ pub mod video;
 pub mod viewsite;
 pub mod virtual_drop;
 
+use std::collections::HashSet;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -756,12 +757,99 @@ pub fn read_reg_raw(
 /// left out): what Explorer launched and still runs, as the mod's process scan keeps it. Read
 /// only. Background thread.
 pub fn visible_processes() -> Vec<PathBuf> {
-    use std::collections::HashSet;
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    let Some(scan) = windowed_programs() else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
+    for (_, path) in scan.images {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if names.insert(name) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Programs running with a window, as one scan sees them.
+///
+/// A program's window going away is not the program exiting: a tray program keeps running with
+/// no window. So a scan also lists every live process, and a tracked program is closed only once
+/// its process id is gone from that list (or the system reused the id for another program).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowedPrograms {
+    /// Every live process id from the system's process list.
+    pub processes: Vec<u32>,
+    /// The process ids that own a visible top-level window, Arke itself and console hosts left
+    /// out: the programs the history follows.
+    pub windows: Vec<u32>,
+    /// The image behind each of those whose image could be read. A process id missing here is
+    /// one Windows would not tell us about (an elevated program): it is still running.
+    pub images: Vec<(u32, PathBuf)>,
+}
+
+/// One look at the programs running with a window: the process list says what is still running,
+/// so a window that goes away is not taken for a program that closed. Arke itself is left out.
+/// `None` when Windows could not list the windows or the processes: a failed scan must not read
+/// as every program having closed. Read only. Background thread.
+pub fn windowed_programs() -> Option<WindowedPrograms> {
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+
+    let windows = visible_window_pids()?;
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut processes: Vec<u32> = Vec::new();
+    let mut windowed: Vec<u32> = Vec::new();
+    let mut images: Vec<(u32, PathBuf)> = Vec::new();
+    // SAFETY: entry is sized for the call; the snapshot handle is closed below.
+    if unsafe { Process32FirstW(snapshot, &raw mut entry) }.is_err() {
+        // SAFETY: the snapshot handle came from CreateToolhelp32Snapshot and is closed once.
+        let _ = unsafe { CloseHandle(snapshot) };
+        return None;
+    }
+    loop {
+        let pid = entry.th32ProcessID;
+        processes.push(pid);
+        if windows.contains(&pid) {
+            windowed.push(pid);
+            if let Some(path) = process_path(pid) {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if name != "conhost.exe" && name != "openconsole.exe" {
+                    images.push((pid, path));
+                }
+            }
+        }
+        // SAFETY: entry stays sized for every call.
+        if unsafe { Process32NextW(snapshot, &raw mut entry) }.is_err() {
+            break;
+        }
+    }
+    // SAFETY: the snapshot handle came from CreateToolhelp32Snapshot and is closed once.
+    let _ = unsafe { CloseHandle(snapshot) };
+    Some(WindowedPrograms {
+        processes,
+        windows: windowed,
+        images,
+    })
+}
+
+/// The process ids owning a visible top-level window, this Arke left out (`None` when Windows
+/// cannot enumerate the windows at all: the empty list would be for the wrong reason).
+fn visible_window_pids() -> Option<HashSet<u32>> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
     };
@@ -783,42 +871,8 @@ pub fn visible_processes() -> Vec<PathBuf> {
 
     let mut pids: HashSet<u32> = HashSet::new();
     // SAFETY: the callback only touches `pids`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(with_window), LPARAM((&raw mut pids) as isize)) };
-    if pids.is_empty() {
-        return Vec::new();
-    }
-    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return Vec::new();
-    };
-    let mut entry = PROCESSENTRY32W {
-        dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or_default(),
-        ..Default::default()
-    };
-    let mut out: Vec<PathBuf> = Vec::new();
-    let mut names: HashSet<String> = HashSet::new();
-    // SAFETY: entry is sized for the call; the snapshot handle is closed below.
-    if unsafe { Process32FirstW(snapshot, &raw mut entry) }.is_ok() {
-        loop {
-            if pids.contains(&entry.th32ProcessID)
-                && let Some(path) = process_path(entry.th32ProcessID)
-            {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
-                if name != "conhost.exe" && name != "openconsole.exe" && names.insert(name) {
-                    out.push(path);
-                }
-            }
-            // SAFETY: entry stays sized for every call.
-            if unsafe { Process32NextW(snapshot, &raw mut entry) }.is_err() {
-                break;
-            }
-        }
-    }
-    // SAFETY: the snapshot handle came from CreateToolhelp32Snapshot and is closed once.
-    let _ = unsafe { CloseHandle(snapshot) };
-    out
+    unsafe { EnumWindows(Some(with_window), LPARAM((&raw mut pids) as isize)) }.ok()?;
+    Some(pids)
 }
 
 /// The program behind `pid`.

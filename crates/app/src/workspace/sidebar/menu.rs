@@ -1,13 +1,18 @@
 //! The sidebar's menus (a folder's, a favorite's, a tab's, the window's, the back and
 //! forward history's): their rows, and the panel they are drawn in.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use arke_core::entry::Entry;
 use arke_core::filetype::FileKind;
 use gpui::{
-    AnimationExt as _, AnyElement, App, ClickEvent, Context, KeyDownEvent, MouseDownEvent, Pixels,
-    Point, SharedString, Window, div, img, prelude::*, px, svg,
+    AnimationExt as _, AnyElement, App, ClickEvent, Context, KeyDownEvent, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, SharedString, Window, div, img, prelude::*, px, svg,
 };
 use rust_i18n::t;
 
@@ -46,17 +51,45 @@ fn history_file_type(path: &Path) -> bool {
         .is_some_and(|e| HISTORY_FILE_TYPES.contains(&e.as_str()))
 }
 
+/// A shell namespace path (`::{CLSID}`, `shell:…`) names something Windows shows without a file
+/// on disk: the history keeps it, though `Path::exists` would say no.
+fn virtual_shell_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with("::") || text.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
+}
+
 /// The longest a history row's name gets; the middle is cut past it, as the Explorer History
 /// Menu mod does (`kMenuItemTitleChars`).
 const HISTORY_TITLE_CHARS: usize = 56;
 
+/// The most files the history menu keeps after filtering: the setting's largest list is 100,
+/// and the rest of the room is for the menu to pick from as the setting shrinks or grows.
+const HISTORY_FILES_KEPT: usize = 200;
+
 /// The most rows one folder's column lists, so a folder with tens of thousands stays quick.
-const MAX_FOLDER_ROWS: usize = 200;
+/// The file list's contents menu passes it (and its own setting can change it).
+pub(in crate::workspace) const MAX_FOLDER_ROWS: usize = 200;
+
+/// How long one folder's listing may take before the column is drawn with what it has: a network
+/// path can take seconds, and the menu must not wait on it.
+pub(in crate::workspace) const FOLDER_ROWS_SECS: u64 = 5;
+
+/// Numbers the history reads: an answer is put in only if no later read has started since
+/// (`SidebarMenu.history_read`), so an old read can't fill a list the user has reopened.
+static NEXT_HISTORY_READ: AtomicU64 = AtomicU64::new(1);
 
 /// The rows of a folder opened in the file list's contents menu (`sidebar/folder_menu.rs`): its
 /// folders first, then its files, each by name. Read on a thread of its own (a network path can
-/// take its time).
-pub(in crate::workspace) fn folder_rows(path: &Path) -> Vec<SidebarRow> {
+/// take its time). `show_hidden` keeps the items Windows hides (its Hidden attribute, not a
+/// leading dot); `limit` caps the rows and `secs` the time spent reading. What the cap or the
+/// time left out is said in a gray row at the end (`history.folder_truncated`), so a short list
+/// doesn't pass for the whole folder.
+pub(in crate::workspace) fn folder_rows(
+    path: &Path,
+    show_hidden: bool,
+    limit: usize,
+    secs: u64,
+) -> Vec<SidebarRow> {
     let unnamed = |path: &Path| {
         truncate_middle(
             &path
@@ -71,39 +104,66 @@ pub(in crate::workspace) fn folder_rows(path: &Path) -> Vec<SidebarRow> {
             SidebarAction::HistoryEmpty(HistoryList::Files),
         )];
     };
+    let started = Instant::now();
+    let budget = Duration::from_secs(secs);
+    // One past the cap tells that there are more; the extra row is not kept.
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
-    for entry in read.filter_map(Result::ok) {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
+    let mut truncated = false;
+    for entry in read {
+        if secs > 0 && started.elapsed() >= budget {
+            truncated = true;
+            break;
+        }
+        // The metadata a `DirEntry` carries (no extra syscall on Windows) tells the real
+        // Hidden attribute; the dot-prefix rule applies only where the platform has it.
+        let Ok(entry) = entry else { continue };
+        let Some(hidden_rules) = Entry::from_dir_entry(&entry) else {
+            continue;
+        };
+        if hidden_rules.concealed(show_hidden) {
             continue;
         }
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_dir() {
+        if dirs.len() + files.len() >= limit {
+            truncated = true;
+            break;
+        }
+        if hidden_rules.is_dir_like() {
             dirs.push(entry.path());
         } else {
             files.push(entry.path());
         }
     }
+    // `natural_cmp` reads the names as written: fold them first, as the file list's own sort
+    // keys are, or `IMG10` would sort before `img9` by its capital letters alone.
     let by_name = |a: &PathBuf, b: &PathBuf| {
-        a.file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .cmp(&b.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        arke_core::sort::natural_cmp(
+            &a.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().to_lowercase()),
+            &b.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().to_lowercase()),
+        )
     };
     dirs.sort_by(by_name);
     files.sort_by(by_name);
     let mut rows: Vec<SidebarRow> = dirs
         .into_iter()
-        .take(MAX_FOLDER_ROWS)
+        .take(limit)
         .map(|dir| (unnamed(&dir).into(), SidebarAction::FolderInMenu(dir)))
         .collect();
-    let room = MAX_FOLDER_ROWS.saturating_sub(rows.len());
+    let room = limit.saturating_sub(rows.len());
     rows.extend(
         files
             .into_iter()
             .take(room)
             .map(|file| (unnamed(&file).into(), SidebarAction::OpenFile(file))),
     );
+    if truncated {
+        rows.push((
+            t!("history.folder_truncated").into_owned().into(),
+            SidebarAction::HistoryEmpty(HistoryList::Files),
+        ));
+    }
     if rows.is_empty() {
         rows.push((
             t!("history.empty_folder").into_owned().into(),
@@ -401,15 +461,90 @@ pub(in crate::workspace) struct SidebarMenu {
     has_keys: bool,
     /// The row the arrow keys are on.
     highlighted: Option<usize>,
-    /// Which list of the history menu is shown (`None`: its first level, or a menu that isn't
-    /// one): the files list fills in when the background read lands, and only if it is shown.
-    level: Option<HistoryList>,
     /// While a list opened from a row ("Show hidden items ›") is shown in its place: the rows it
     /// came from and that row, which Left and its first row go back to.
     parent: Option<(Vec<SidebarRow>, usize)>,
     /// The letter that picks each row (#795), and whether the underlines are drawn.
     access: Vec<Option<Access>>,
     cues: Cues,
+    /// The history list a row opened beside the menu, as a Windows submenu (the History button's):
+    /// its own window, the menu's rows stay, and the row it hangs off stays highlighted.
+    submenu: Option<HistorySubmenu>,
+    /// Each row's place in the menu's own window as last drawn (logical pixels), for the list
+    /// that hangs beside it. Measured as the row is painted, not counted from its number: the
+    /// menu's padding and the shadow around its window put a counted row a few pixels off.
+    row_bounds: Rc<RefCell<Vec<Option<gpui::Bounds<Pixels>>>>>,
+    /// The number of the history read in flight (`refresh_history_files`): an older read's
+    /// answer is dropped when it lands, so it can't fill a list a newer round has reopened.
+    history_read: u64,
+}
+
+/// The history list a row of the History button's menu opened: one window beside that row, as
+/// `MF_POPUP` does. The history is two levels — the button's menu and the list — and its rows
+/// are leaves: a tab's folder opens, it doesn't browse further from the menu.
+pub(in crate::workspace) struct HistorySubmenu {
+    /// The row it hangs off. A cell, not a copy: pointing at the other list moves this window
+    /// to that row (`Anchor::Beside` reads it afresh on each draw) instead of closing it.
+    row: Rc<Cell<usize>>,
+    /// Which list it shows (the two rows of the menu above it).
+    list: HistoryList,
+    items: Vec<SidebarRow>,
+    access: Vec<Option<Access>>,
+    /// The window it is drawn in (`popup.rs`). Its own window stays while the menu does.
+    popup: crate::popup::Single,
+    /// The row the arrow keys are on. `None` until a key is used.
+    highlighted: Option<usize>,
+    /// Numbers the tabs list's own read (its folders checked on a thread): an answer from a
+    /// list that has been closed, reopened or switched away from is dropped.
+    tabs_read: u64,
+}
+
+impl HistorySubmenu {
+    /// Whether the tabs answer numbered `read` belongs to this list as it stands now.
+    fn answers_tabs_read(&self, read: u64) -> bool {
+        self.list == HistoryList::Tabs && self.tabs_read == read
+    }
+}
+
+/// The tab folders that are still there: a real folder, or a shell place (`::{CLSID}`,
+/// `shell:…`) which has no directory on disk. `max` applies last, so a gone entry doesn't use
+/// up a place a later one would fill.
+fn kept_tab_paths(candidates: impl IntoIterator<Item = PathBuf>, max: usize) -> Vec<PathBuf> {
+    candidates
+        .into_iter()
+        .filter(|path| {
+            virtual_shell_path(path)
+                || std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+        })
+        .take(max)
+        .collect()
+}
+
+/// The letter that looks a row up by its label: the first letter no row before it took, as a
+/// Windows menu gives its items. A history list is files, so every row's own name is its key;
+/// a name with no ASCII letter in it takes none.
+fn history_list_access(items: &[SidebarRow]) -> Vec<Option<Access>> {
+    let mut taken: Vec<char> = Vec::new();
+    items
+        .iter()
+        .map(|(label, _)| {
+            for (at, c) in label.char_indices() {
+                if !c.is_ascii_alphanumeric() {
+                    continue;
+                }
+                let key = c.to_ascii_uppercase();
+                if taken.contains(&key) {
+                    continue;
+                }
+                taken.push(key);
+                return Some(Access {
+                    key: c,
+                    at: Some(at),
+                });
+            }
+            None
+        })
+        .collect()
 }
 
 
@@ -424,9 +559,6 @@ fn menu_detail(action: &SidebarAction) -> Option<SharedString> {
         SidebarAction::OpenWorkspace { tabs, .. } => {
             Some(tn!("workspaces.tabs", *tabs).into_owned().into())
         }
-        // The lists the history button opens in place of its menu.
-        SidebarAction::History(HistoryList::Tabs | HistoryList::Files) => Some("›".into()),
-
         _ => None,
     }
 }
@@ -641,14 +773,16 @@ impl Workspace {
             position,
             access: menu_access(&items),
             cues,
+            row_bounds: Rc::new(RefCell::new(vec![None; items.len()])),
+            history_read: 0,
             items,
             tabs,
             popup: crate::popup::Single::new(),
             focus: cx.focus_handle(),
             has_keys: false,
             highlighted: None,
-            level: None,
             parent: None,
+            submenu: None,
         });
         cx.stop_propagation();
         cx.notify();
@@ -757,16 +891,28 @@ impl Workspace {
     /// Reads the Windows recent list in the background: the history menu's files, kept to the
     /// types a person opens ([`HISTORY_FILE_TYPES`]). The menu shows what the last read found.
     fn refresh_history_files(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        // This read's number: the menu keeps it, and an answer that lands after a newer read
+        // started, or after the menu was reopened, is dropped instead of filling the list.
+        let read = NEXT_HISTORY_READ.fetch_add(1, Ordering::Relaxed);
+        menu.history_read = read;
         let shell = Arc::clone(&self.services.shell);
+        // Taken before the read starts, on the caller's thread: the scan behind it is a snapshot
+        // of now, and the background thread must not ask for another.
+        let program_candidates = self.program_history_candidates();
         let (tx, rx) = flume::bounded::<Vec<PathBuf>>(1);
         crate::explorer::spawn_thread("history-recent", move || {
             // The Shell "Recent" folder is read whether or not File Explorer shows recent
             // files in Quick access (`ShowRecent`): the Explorer History Menu mod reads it too,
             // and the folder is kept up to date either way. The programs Explorer launched
-            // (its UserAssist counters) and what was typed into Win+R (RunMRU) are merged in as
-            // the mod merges them, then the list is kept to the types a person opens.
+            // (its UserAssist counters, RunMRU, and the platform's own scan) are merged in with
+            // their real times as the mod merges them, and only then is the list kept to the
+            // types a person opens: cutting to 60 first threw away most of what this machine
+            // records.
             let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = shell
-                .recent_files(60)
+                .recent_files(usize::MAX)
                 .into_iter()
                 .map(|recent| (recent.path, recent.used))
                 .collect();
@@ -776,35 +922,66 @@ impl Workspace {
                     .into_iter()
                     .map(|recent| (recent.path, recent.used)),
             );
-            // The programs running with a window right now: the shell's history misses those
-            // started without it (a launcher, a command line), as the mod's process scan notes.
-            let now = std::time::SystemTime::now();
-            candidates.extend(
-                arke_platform::windows::visible_processes()
-                    .into_iter()
-                    .map(|path| (path, now)),
-            );
+            // The programs the shell's history misses (started without Explorer), with the
+            // times the platform read for them; the source that scans them once held "now"
+            // for all of them, which put them above everything older.
+            candidates.extend(program_candidates);
             candidates.sort_by_key(|(_, used)| std::cmp::Reverse(*used));
-            let mut files: Vec<PathBuf> = Vec::with_capacity(candidates.len());
+            let mut files: Vec<PathBuf> = Vec::with_capacity(HISTORY_FILES_KEPT);
+            // The same file can be in the recent folder and in the counters; Windows spells
+            // paths regardless of case, so the names compare folded.
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for (path, _) in candidates {
-                if !history_file_type(&path) {
+                // A shell's own place (`::{CLSID}`, `shell:…`) is kept as it is: it has no file
+                // on disk and is no one of the types below. Anything else must still be a file
+                // — a folder the history recorded is no row for this list. The checks stop once
+                // the sorted list is full, so a history of thousands isn't stat-ed whole.
+                let virtual_place = virtual_shell_path(&path);
+                if !virtual_place && !history_file_type(&path) {
                     continue;
                 }
-                // The same file can be in the recent folder and in the counters.
-                if files.iter().any(|seen| {
-                    seen.to_string_lossy()
-                        .eq_ignore_ascii_case(&path.to_string_lossy())
-                }) {
+                if !virtual_place && !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                    continue;
+                }
+                if !seen.insert(path.to_string_lossy().to_ascii_lowercase()) {
                     continue;
                 }
                 files.push(path);
+                if files.len() >= HISTORY_FILES_KEPT {
+                    break;
+                }
             }
             let _ = tx.send(files);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(files) = rx.recv_async().await {
                 let _ = this.update(cx, |this, cx| {
+                    // A later read (or a reopened menu) has the floor: this one's answer would
+                    // fill a list the user asked for again, or one they have already left.
+                    if !this
+                        .menu
+                        .as_ref()
+                        .is_some_and(|menu| menu.history_read == read)
+                    {
+                        return;
+                    }
                     this.history_files = Some(files);
+                    // A files list open beside the menu shows what was just read; the tabs
+                    // list is its own, and is left as it is.
+                    if this.menu.as_ref().is_some_and(|menu| {
+                        menu.submenu
+                            .as_ref()
+                            .is_some_and(|sub| sub.list == HistoryList::Files)
+                    }) {
+                        let rows = this.history_rows(HistoryList::Files, cx);
+                        let access = history_list_access(&rows);
+                        if let Some(sub) = this.menu.as_mut().and_then(|m| m.submenu.as_mut()) {
+                            sub.items = rows;
+                            sub.access = access;
+                            sub.highlighted = None;
+                        }
+                        this.refresh_history_submenu(cx);
+                    }
                     cx.notify();
                 });
             }
@@ -813,7 +990,7 @@ impl Workspace {
     }
 
     /// The history button's menu (`title_bar.rs`): the closed tabs and the files opened most
-    /// recently, each one level down in place of this menu, as "Show hidden items ›" is.
+    /// recently, each beside it in a window of its own as a Windows submenu, as `MF_POPUP` does.
     pub(in crate::workspace) fn open_recent_menu(
         &mut self,
         position: Point<Pixels>,
@@ -823,56 +1000,373 @@ impl Workspace {
         if self.menu_icon_watch.is_none()
             && let Some(store) = MediaStore::existing(cx)
         {
-            self.menu_icon_watch = Some(cx.observe(&store, |_, _, cx| cx.notify()));
+            // The icons land one by one: the menu's window and the list's own window draw
+            // again as they come in.
+            self.menu_icon_watch = Some(cx.observe(&store, |this, _, cx| {
+                this.refresh_history_submenu(cx);
+                cx.notify();
+            }));
         }
-        self.refresh_history_files(cx);
         let items = vec![
             row(t!("history.tabs"), SidebarAction::History(HistoryList::Tabs)),
             row(t!("history.files"), SidebarAction::History(HistoryList::Files)),
             row(t!("history.clear_tabs"), SidebarAction::ClearTabHistory),
         ];
         self.open_sidebar_menu(position, items, cx);
+        // The menu is open, with its number for this read: what lands later fills its files
+        // list, and only while that menu is still the one open.
+        self.refresh_history_files(cx);
     }
 
-    /// A history list, in place of the menu it was picked from: a row back on top, then what the
-    /// list holds, newest first. `Back` brings the menu it came from back, on its row.
-    pub(in crate::workspace) fn open_history_level(
+    /// The list row `ix` opens beside the menu, in a window of its own at the row's height, as a
+    /// Windows submenu (`MF_POPUP`) does: the menu stays as it is, on that row, and moving the
+    /// pointer into the submenu doesn't take either away. Another row replaces it or takes it
+    /// away; Left and Esc go back.
+    pub(in crate::workspace) fn open_history_submenu(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(list) = self
+            .menu
+            .as_ref()
+            .and_then(|m| m.items.get(ix))
+            .and_then(|(_, a)| match a {
+                SidebarAction::History(HistoryList::Tabs) => Some(HistoryList::Tabs),
+                SidebarAction::History(HistoryList::Files) => Some(HistoryList::Files),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let rows = self.history_rows(list, cx);
+        let access = history_list_access(&rows);
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        // Already open on this row: what it lists stays (the pointer jittering on a row must not
+        // rebuild it).
+        if menu
+            .submenu
+            .as_ref()
+            .is_some_and(|sub| sub.row.get() == ix)
+        {
+            return;
+        }
+        // One window moves from row to row: the list is drawn again in place, and its anchor
+        // reads the new row's measured bounds and moves it, instead of a second window opening
+        // over the first.
+        if menu.submenu.is_some() {
+            let sub = menu.submenu.as_mut().expect("just checked");
+            sub.row.set(ix);
+            sub.list = list;
+            sub.items = rows;
+            sub.access = access;
+            sub.highlighted = None;
+            sub.tabs_read = 0;
+        } else {
+            menu.submenu = Some(HistorySubmenu {
+                row: Rc::new(Cell::new(ix)),
+                list,
+                items: rows,
+                access,
+                popup: crate::popup::Single::new(),
+                highlighted: None,
+                tabs_read: 0,
+            });
+        }
+        // The row it hangs off stays lit while the list is open, as Windows holds it.
+        menu.highlighted = Some(ix);
+        // The tabs list shows the merged folders at once; the check that they are still there
+        // runs beside it, so a slow Recent read or a hanging path doesn't hold the list up.
+        if list == HistoryList::Tabs {
+            let candidates = self.history_tab_paths(cx);
+            self.refresh_history_tabs(candidates, cx);
+        }
+        self.refresh_history_submenu(cx);
+        cx.notify();
+    }
+
+    /// Draws the history list's window again: its items changed, or the row it hangs off did
+    /// (the anchor is read afresh and the window moved there on that draw).
+    fn refresh_history_submenu(&mut self, cx: &mut Context<Self>) {
+        let Some(window) = self
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.submenu.as_ref())
+            .and_then(|sub| sub.popup.window())
+        else {
+            return;
+        };
+        if window.update(cx, |_, window, _| window.refresh()).is_err() {
+            // Its window went away by itself: a fresh slot opens one at the next draw.
+            if let Some(sub) = self.menu.as_mut().and_then(|menu| menu.submenu.as_mut()) {
+                sub.popup = crate::popup::Single::new();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Opens the submenu a row naming `list` hangs off (a click or key on it, which names the
+    /// list rather than the row's place in the menu).
+    pub(in crate::workspace) fn open_history_submenu_for(
         &mut self,
         list: HistoryList,
         cx: &mut Context<Self>,
     ) {
-        let rows = self.history_rows(list, cx);
-        let Some(menu) = self.menu.as_mut() else {
-            return;
-        };
-        let keyed = menu.highlighted.is_some();
-        match list {
-            HistoryList::Back => {
-                let Some((items, at)) = menu.parent.take() else {
-                    return;
-                };
-                menu.items = items;
-                menu.level = None;
-                menu.highlighted = keyed.then_some(at);
-            }
-            HistoryList::Tabs | HistoryList::Files => {
-                let from = menu.highlighted.or_else(|| {
-                    menu.items
-                        .iter()
-                        .position(|(_, a)| matches!(a, SidebarAction::History(l) if *l == list))
-                });
-                let parent = std::mem::replace(&mut menu.items, rows);
-                menu.parent = Some((parent, from.unwrap_or(0)));
-                menu.level = Some(list);
-                let first = usize::from(menu.items.len() > 1);
-                menu.highlighted = keyed.then_some(first);
-            }
+        let ix = self.menu.as_ref().and_then(|m| {
+            m.items
+                .iter()
+                .position(|(_, a)| matches!(a, SidebarAction::History(l) if *l == list))
+        });
+        if let Some(ix) = ix {
+            self.open_history_submenu(ix, cx);
         }
-        menu.access = menu_access(&menu.items);
+    }
+
+    /// Takes the submenu away, as pressing Esc in it or moving onto a row that opens nothing
+    /// does; the menu it hung off stays open, on its row.
+    pub(in crate::workspace) fn close_history_submenu_level(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.as_mut()
+            && menu.submenu.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    /// [`crate::popup::Single::ensure`]'s way back to the submenu.
+    fn submenu_popup(this: &mut Self) -> Option<&mut crate::popup::Single> {
+        this.menu.as_mut()?.submenu.as_mut().map(|s| &mut s.popup)
+    }
+
+    /// The submenu's own window close hook. It doesn't clear the submenu: a window closing
+    /// because the list moved to the other row must not take the list that replaced it down.
+    /// A real dismissal is the menu's own — Esc, a press beside the list (handed to the window
+    /// below, which closes the menu), or the owner window going away.
+    fn close_history_submenu(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
     }
 
+    /// The submenu's panel: the history list itself, drawn as the menu's rows are (an icon, the
+    /// full path under the pointer) without group lines. The list is leaves: a tab's row opens
+    /// its folder, it doesn't open another list.
+    fn history_submenu_panel(
+        &mut self,
+        max_h: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let sub = menu.submenu.as_ref()?;
+        let owner = sub.popup.owner();
+        let actions: Vec<SidebarAction> = sub
+            .items
+            .iter()
+            .map(|(_, action)| action.clone())
+            .collect();
+        let icons = self.history_row_icons(&actions, window, cx);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(sub.items.len());
+        for (ix, (label, action)) in sub.items.iter().enumerate() {
+            let action = action.clone();
+            let enabled = self.menu_row_enabled(&action);
+            // The file's or folder's own icon, as the file list has one on each row.
+            let shell_icon = icons.get(ix).cloned().flatten();
+            // The full path under the pointer, as the mod's tooltip has it.
+            let row_path = match &action {
+                SidebarAction::HistoryTab(path) | SidebarAction::OpenFile(path) => {
+                    Some(path.display().to_string())
+                }
+                _ => None,
+            };
+            let glyph = if shell_icon.is_some() {
+                None
+            } else {
+                menu_glyph(&action)
+            };
+            let access = sub.access.get(ix).copied().flatten();
+            let highlighted = sub.highlighted == Some(ix);
+            rows.push(
+                div()
+                    .id(("history-submenu-item", ix))
+                    .a11y_menu_item(label.clone(), enabled, false, highlighted)
+                    .when_some(access, |d, access| {
+                        gpui::StatefulInteractiveElement::aria_access_key(
+                            d,
+                            access_key_text(access),
+                        )
+                    })
+                    .h(theme::h_ctl_sm() + theme::s_4())
+                    .mx(theme::s_4())
+                    .px(theme::s_8())
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .rounded(theme::r_8())
+                    .when(enabled, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(theme::wash()))
+                    })
+                    // The row the arrow keys are on, as the menu's own rows show it.
+                    .when(highlighted, |d| d.bg(theme::wash()))
+                    .when_some(row_path, |d, path| {
+                        d.tooltip(crate::workspace::tooltip(path))
+                    })
+                    .when(!enabled, |d| d.text_color(theme::text_disabled()))
+                    .child(
+                        div()
+                            .size(theme::icon())
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .children(
+                                shell_icon.map(|icon| img(icon.shown()).size(theme::icon())),
+                            )
+                            .children(glyph.map(|glyph| {
+                                svg()
+                                    .path(glyph.path())
+                                    .size(theme::icon())
+                                    .text_color(theme::text_muted())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(access_text(label.clone(), access, menu.cues)),
+                    )
+                    .on_click(crate::popup::listener_in(
+                        owner,
+                        cx,
+                        move |this, e: &ClickEvent, window, cx| {
+                            this.drop_stale_menu();
+                            if this.menu.is_some() && enabled {
+                                match &action {
+                                    // Shift shows the file in its folder, as the mod's rows do.
+                                    SidebarAction::OpenFile(path) if e.modifiers().shift => {
+                                        this.run_sidebar_action(
+                                            SidebarAction::RevealFile(path.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    }
+                                    _ => this.run_sidebar_action(action.clone(), window, cx),
+                                }
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .into_any_element(),
+            );
+        }
+        Some(
+            div()
+                .id("history-submenu")
+                .role(gpui::Role::Menu)
+                .occlude()
+                .w(crate::theme::scaled_px(220.))
+                .max_h(max_h)
+                .overflow_y_scroll()
+                .py(theme::s_4())
+                .rounded(theme::r_12())
+                .bg(theme::overlay())
+                .shadow(theme::elev_menu())
+                .ui_font()
+                .text_size(theme::fs_14())
+                .children(rows)
+                .into_any_element(),
+        )
+    }
 
+    /// The folders the tabs list shows: the tabs opened, newest first, and the tabs still open,
+    /// the same folder once. Memory only — a folder recorded here may be gone, and checking is
+    /// the background read's job (`refresh_history_tabs`), so a slow disk or a slow Recent read
+    /// never holds the list up.
+    fn history_tab_paths(&self, cx: &App) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut push = |path: PathBuf| {
+            if !paths.iter().any(|seen| crate::explorer::same_folder(seen, &path)) {
+                paths.push(path);
+            }
+        };
+        for path in &self.recent_tabs {
+            push(path.clone());
+        }
+        for tab in &self.tabs {
+            if let Some(path) = tab.view().read(cx).display_path() {
+                push(path.to_path_buf());
+            }
+        }
+        paths
+    }
+
+    /// The rows of `paths`, at most `max` of them: the folder's name, cut in the middle.
+    fn tab_rows(paths: &[PathBuf], max: usize) -> Vec<SidebarRow> {
+        paths
+            .iter()
+            .take(max)
+            .map(|path| {
+                let label = truncate_middle(
+                    &path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string()),
+                    HISTORY_TITLE_CHARS,
+                );
+                row(label.into(), SidebarAction::HistoryTab(path.clone()))
+            })
+            .collect()
+    }
+
+    /// Checks the tabs list's folders on a thread — a real folder is kept, a shell place
+    /// (`::{CLSID}`, `shell:…`) too, a folder gone since it was recorded is dropped — and puts
+    /// what is left in, limited last, if the list is still the one that asked. A closed,
+    /// reopened or switched list never shows an older answer.
+    fn refresh_history_tabs(&mut self, candidates: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        let Some(sub) = menu.submenu.as_mut() else {
+            return;
+        };
+        if sub.list != HistoryList::Tabs {
+            return;
+        }
+        let read = NEXT_HISTORY_READ.fetch_add(1, Ordering::Relaxed);
+        sub.tabs_read = read;
+        let (tx, rx) = flume::bounded::<Vec<PathBuf>>(1);
+        crate::explorer::spawn_thread("history-tabs", move || {
+            let _ = tx.send(kept_tab_paths(candidates, usize::MAX));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(paths) = rx.recv_async().await {
+                let _ = this.update(cx, |this, cx| {
+                    if !this
+                        .menu
+                        .as_ref()
+                        .and_then(|menu| menu.submenu.as_ref())
+                        .is_some_and(|sub| sub.answers_tabs_read(read))
+                    {
+                        return;
+                    }
+                    let tabs_max = SettingsStore::try_global(cx)
+                        .map_or(20, |store| store.read(cx).settings.history_tabs_max);
+                    let mut rows = Self::tab_rows(&paths, tabs_max);
+                    if rows.is_empty() {
+                        rows.push(row(
+                            t!("history.empty_tabs"),
+                            SidebarAction::HistoryEmpty(HistoryList::Tabs),
+                        ));
+                    }
+                    let access = history_list_access(&rows);
+                    if let Some(sub) = this.menu.as_mut().and_then(|menu| menu.submenu.as_mut()) {
+                        sub.items = rows;
+                        sub.access = access;
+                        sub.highlighted = None;
+                    }
+                    this.refresh_history_submenu(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
 
     /// The rows of a history list: the closed tabs or the recent files, newest first.
     fn history_rows(&self, list: HistoryList, cx: &mut Context<Self>) -> Vec<SidebarRow> {
@@ -889,27 +1383,10 @@ impl Workspace {
             // mod records them the same way): the tads still open come after, so the list is
             // never empty on a fresh start.
             HistoryList::Tabs => {
-                // The tabs opened, as the Explorer History Menu mod records them: not every
-                // folder navigated in a tab (that is `settings.recent`, another list).
-                let mut paths: Vec<PathBuf> = self.recent_tabs.iter().take(tabs_max).cloned().collect();
-                for tab in &self.tabs {
-                    let Some(path) = tab.view().read(cx).display_path().map(Path::to_path_buf) else {
-                        continue;
-                    };
-                    if !paths.iter().any(|p| crate::explorer::same_folder(p, &path)) {
-                        paths.push(path);
-                    }
-                }
-                rows.extend(paths.into_iter().take(tabs_max).map(|path| {
-                    let label = truncate_middle(
-                        &path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string()),
-                        HISTORY_TITLE_CHARS,
-                    );
-                    row(label.into(), SidebarAction::HistoryTab(path))
-                }));
+                // Merged and deduped first: an entry that is gone must not use up a place a
+                // later one would fill (the background check below keeps the same rule).
+                let paths = self.history_tab_paths(cx);
+                rows.extend(Self::tab_rows(&paths, tabs_max));
             }
             HistoryList::Files => {
                 let recent = self.history_files.clone().unwrap_or_default();
@@ -924,7 +1401,6 @@ impl Workspace {
                     row(label.into(), SidebarAction::OpenFile(path))
                 }));
             }
-            HistoryList::Back => {}
         }
         // Nothing to list: one gray row that says so, as the mod's menus have.
         if rows.is_empty() {
@@ -1071,11 +1547,26 @@ impl Workspace {
             .is_some_and(|m| m.has_keys && m.focus.is_focused(window))
     }
 
-    /// Up and Down: the row before or after, round the ends, as in a Windows menu.
+    /// Up and Down: the row before or after, round the ends, as in a Windows menu. With the
+    /// history list open the keys are in it.
     fn sidebar_menu_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
+        if let Some(sub) = menu.submenu.as_mut() {
+            let count = sub.items.len();
+            if count == 0 {
+                return;
+            }
+            sub.highlighted = Some(match (sub.highlighted, forward) {
+                (None, true) => 0,
+                (None, false) => count - 1,
+                (Some(ix), true) => (ix + 1) % count,
+                (Some(ix), false) => (ix + count - 1) % count,
+            });
+            cx.notify();
+            return;
+        }
         let count = menu.items.len();
         if count == 0 {
             return;
@@ -1089,11 +1580,19 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Home and End: the first or the last row.
+    /// Home and End: the first or the last row, of the history list when it is open.
     fn sidebar_menu_edge(&mut self, last: bool, cx: &mut Context<Self>) {
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
+        if let Some(sub) = menu.submenu.as_mut() {
+            let Some(end) = sub.items.len().checked_sub(1) else {
+                return;
+            };
+            sub.highlighted = Some(if last { end } else { 0 });
+            cx.notify();
+            return;
+        }
         let Some(end) = menu.items.len().checked_sub(1) else {
             return;
         };
@@ -1101,9 +1600,22 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Enter: runs the highlighted row, as its click does (nothing when it can't run now).
+    /// Enter: runs the highlighted row, as its click does (nothing when it can't run now). The
+    /// history list's rows are leaves: a tab's folder or a file opens, it doesn't browse deeper.
     fn sidebar_menu_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_stale_menu();
+        let sub_hit = self.menu.as_ref().and_then(|menu| {
+            let sub = menu.submenu.as_ref()?;
+            let (_, action) = sub.items.get(sub.highlighted?)?;
+            Some(action.clone())
+        });
+        if let Some(action) = sub_hit {
+            if self.menu_row_enabled(&action) {
+                self.run_sidebar_action(action, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         let Some((_, action)) = self
             .menu
             .as_ref()
@@ -1148,6 +1660,23 @@ impl Workspace {
             return;
         }
         cx.stop_propagation();
+        // In the submenu a letter puts the arrow keys on the row with it: the files are a list
+        // of names, so the first letter of each is its key. Enter (or a click) runs the row.
+        let sub_hit = self.menu.as_ref().and_then(|menu| {
+            let sub = menu.submenu.as_ref()?;
+            sub.access.iter().enumerate().find_map(|(ix, access)| {
+                let (_, action) = sub.items.get(ix)?;
+                (access.is_some_and(|a| a.matches(typed)) && self.menu_row_enabled(action))
+                    .then_some(ix)
+            })
+        });
+        if let Some(row) = sub_hit {
+            if let Some(sub) = self.menu.as_mut().and_then(|m| m.submenu.as_mut()) {
+                sub.highlighted = Some(row);
+            }
+            cx.notify();
+            return;
+        }
         // One row has a key (`assign_access`); a row that can't run now doesn't answer to it.
         let hit = self.menu.as_ref().and_then(|menu| {
             menu.access.iter().enumerate().find_map(|(ix, access)| {
@@ -1224,6 +1753,31 @@ impl Workspace {
                 cx,
             );
         }
+        // The history list a row opened hangs beside that row, at the place it was really drawn
+        // (the menu's shadow and padding are part of it): its own window stays while the menu
+        // stays, as a Windows submenu does, and moves to the other row when the list switches.
+        let beside = self.menu.as_ref().and_then(|menu| {
+            let sub = menu.submenu.as_ref()?;
+            let parent = Rc::downgrade(menu.popup.state()?);
+            Some((parent, Rc::clone(&menu.row_bounds), Rc::clone(&sub.row)))
+        });
+        if let Some((parent, row_bounds, row)) = beside
+            && let Some(menu) = self.menu.as_mut()
+            && let Some(sub) = menu.submenu.as_mut()
+        {
+            sub.popup.ensure(
+                || crate::popup::Anchor::Beside {
+                    parent,
+                    row: Rc::new(move || row_bounds.borrow().get(row.get()).copied().flatten()),
+                    pad: theme::s_4(),
+                },
+                Self::submenu_popup,
+                Self::history_submenu_panel,
+                Self::close_history_submenu,
+                window,
+                cx,
+            );
+        }
         let menu = self.menu.as_mut()?;
         let focus = menu.focus.clone();
         Some(
@@ -1251,14 +1805,31 @@ impl Workspace {
                 .on_action(cx.listener(|this, _: &MenuEnd, _, cx| {
                     this.sidebar_menu_edge(true, cx);
                 }))
-                // Right opens the list a row opens ("Show hidden items ›"), Left goes back from
-                // it; otherwise they do nothing (and don't reach what is behind).
+                // Right opens the list a row opens (a history list beside it, "Show hidden
+                // items ›" in place); Left goes back from either; otherwise they do nothing
+                // (and don't reach what is behind). The history list's rows are leaves: Right
+                // in it does nothing.
                 .on_action(cx.listener(|this, _: &MenuLeft, _, cx| {
-                    if this.menu.as_ref().is_some_and(|m| m.parent.is_some()) {
+                    if this.menu.as_ref().is_some_and(|m| m.submenu.is_some()) {
+                        this.close_history_submenu_level(cx);
+                    } else if this.menu.as_ref().is_some_and(|m| m.parent.is_some()) {
                         this.open_menu_level(&super::super::arrange::LayoutAction::Back, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &MenuRight, _, cx| {
+                    // A history row opens its list beside the menu.
+                    let list = this.menu.as_ref().and_then(|m| {
+                        let ix = m.highlighted?;
+                        match &m.items.get(ix)?.1 {
+                            SidebarAction::History(HistoryList::Tabs) => Some(HistoryList::Tabs),
+                            SidebarAction::History(HistoryList::Files) => Some(HistoryList::Files),
+                            _ => None,
+                        }
+                    });
+                    if let Some(list) = list {
+                        this.open_history_submenu_for(list, cx);
+                        return;
+                    }
                     let opens = this.menu.as_ref().and_then(|m| {
                         let (_, action) = m.items.get(m.highlighted?)?;
                         match action {
@@ -1276,8 +1847,13 @@ impl Workspace {
                     this.sidebar_menu_confirm(window, cx);
                 }))
                 .on_action(cx.listener(|this, _: &MenuDismiss, _, cx| {
-                    this.menu = None;
-                    cx.notify();
+                    // Esc closes the submenu first, then the menu, as in a Windows menu.
+                    if this.menu.as_ref().is_some_and(|m| m.submenu.is_some()) {
+                        this.close_history_submenu_level(cx);
+                    } else {
+                        this.menu = None;
+                        cx.notify();
+                    }
                 }))
                 .on_key_down(cx.listener(Self::sidebar_menu_key))
                 .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -1370,10 +1946,17 @@ impl Workspace {
                 );
             }
             let action = action.clone();
+            let hover_action = action.clone();
             let folder = matches!(
                 action,
                 SidebarAction::HistoryJump { .. } | SidebarAction::TimelineStep { .. }
             );
+            // A history row opens its list beside the menu, as "Show hidden items ›" opens its
+            // list in place: the last field tells a screen reader which rows have one.
+            let opens_list = matches!(
+                action,
+                SidebarAction::History(HistoryList::Tabs | HistoryList::Files)
+            ) || matches!(&action, SidebarAction::Layout(layout) if layout.opens_list());
             // Where a history folder is, so two folders of the same name tell apart.
             let detail = menu_detail(&action);
             // The full path under the pointer, as the Explorer History Menu mod's tooltip has it.
@@ -1416,11 +1999,33 @@ impl Workspace {
                         })
                 }));
             let highlighted = menu.highlighted == Some(ix);
+            // The row the submenu hangs off stays lit while it is open, even with the pointer
+            // in the submenu's own window.
+            let hung = menu
+                .submenu
+                .as_ref()
+                .is_some_and(|sub| sub.row.get() == ix);
             let access = menu.access.get(ix).copied().flatten();
             rows.push(
+                // The row's own place, for the history list beside it: measured as it is drawn
+                // (the menu's shadow and padding included), not counted from its number.
                 div()
-                    .id(("sidebar-menu-item", ix))
-                    .a11y_menu_item(label.clone(), enabled, checked, false)
+                    .on_children_prepainted({
+                        let bounds = Rc::clone(&menu.row_bounds);
+                        move |painted, _, _| {
+                            if let Some(place) = painted.first() {
+                                let mut all = bounds.borrow_mut();
+                                if all.len() <= ix {
+                                    all.resize(ix + 1, None);
+                                }
+                                all[ix] = Some(*place);
+                            }
+                        }
+                    })
+                    .child(
+                        div()
+                            .id(("sidebar-menu-item", ix))
+                    .a11y_menu_item(label.clone(), enabled, checked, highlighted)
                     .when_some(
                         shortcut.clone(),
                         gpui::StatefulInteractiveElement::aria_keyshortcuts,
@@ -1441,8 +2046,9 @@ impl Workspace {
                     .when(enabled, |d| {
                         d.cursor_pointer().hover(|s| s.bg(theme::wash()))
                     })
-                    // The row the arrow keys are on, as the file list's menu shows it.
-                    .when(highlighted, |d| d.bg(theme::wash()))
+                    // The row the arrow keys are on, as the file list's menu shows it; the row a
+                    // submenu hangs off stays lit while it is open.
+                    .when(highlighted || hung, |d| d.bg(theme::wash()))
                     .when_some(row_path, |d, path| {
                         d.tooltip(crate::workspace::tooltip(path))
                     })
@@ -1475,19 +2081,39 @@ impl Workspace {
                                 .child(s),
                         )
                     })
-                    // "Show hidden items ›": it opens a list.
-                    .when(
-                        matches!(&action, SidebarAction::Layout(layout) if layout.opens_list()),
-                        |d| {
-                            d.child(
-                                svg()
-                                    .path(Icon::ChevronRight.path())
-                                    .flex_none()
-                                    .size(theme::icon_sm())
-                                    .text_color(theme::text_subtle()),
-                            )
+                    // "Show hidden items ›" and a history list: the row opens one.
+                    .when(opens_list, |d| {
+                        d.child(
+                            svg()
+                                .path(Icon::ChevronRight.path())
+                                .flex_none()
+                                .size(theme::icon_sm())
+                                .text_color(theme::text_subtle()),
+                        )
+                    })
+                    // A history row opens its list once the pointer is on it, as a Windows
+                    // submenu; another row takes that one away. Leaving a row (into the list
+                    // beside it, or back here) does nothing, so neither window flashes.
+                    .on_mouse_move(crate::popup::listener_in(
+                        owner,
+                        cx,
+                        move |this, _: &MouseMoveEvent, _, cx| {
+                            match &hover_action {
+                                SidebarAction::History(
+                                    HistoryList::Tabs | HistoryList::Files,
+                                ) => this.open_history_submenu(ix, cx),
+                                _ => {
+                                    if this
+                                        .menu
+                                        .as_ref()
+                                        .is_some_and(|m| m.submenu.is_some())
+                                    {
+                                        this.close_history_submenu_level(cx);
+                                    }
+                                }
+                            }
                         },
-                    )
+                    ))
                     .on_click(crate::popup::listener_in(
                         owner,
                         cx,
@@ -1499,6 +2125,8 @@ impl Workspace {
                             cx.notify();
                         },
                     ))
+                            .into_any_element(),
+                    )
                     .into_any_element(),
             );
         }
@@ -1738,5 +2366,141 @@ impl Workspace {
             ));
         }
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder's own order: the names are folded before `natural_cmp`, so `img9` comes before
+    /// `IMG10` by the number, not by the capital letters.
+    #[test]
+    fn folder_rows_sort_naturally_after_folding_the_names() {
+        let dir = temp_dir("natural");
+        for name in ["IMG10.txt", "img9.txt", "img1.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let rows = folder_rows(&dir, false, 10, 5);
+        let names: Vec<String> = rows.iter().map(|(label, _)| label.to_string()).collect();
+        assert_eq!(names, vec!["img1.txt", "img9.txt", "IMG10.txt"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Exactly `limit` rows fit without a cut-short line; one more item and the line is there.
+    #[test]
+    fn folder_rows_says_when_it_cuts_the_list_short() {
+        let dir = temp_dir("limit");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let exact = folder_rows(&dir, false, 4, 5);
+        assert_eq!(exact.len(), 4);
+        assert!(!exact
+            .iter()
+            .any(|(_, action)| matches!(action, SidebarAction::HistoryEmpty(_))));
+        let cut = folder_rows(&dir, false, 3, 5);
+        assert_eq!(cut.len(), 4);
+        assert!(matches!(
+            &cut.last().unwrap().1,
+            SidebarAction::HistoryEmpty(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The letters a history list answers to: one row each, taken from its name, and none for a
+    /// name with no ASCII letter in it.
+    #[test]
+    fn history_rows_take_a_letter_each_from_their_names() {
+        let rows: Vec<SidebarRow> = ["apple.txt", "avocado.txt", "图片"]
+            .into_iter()
+            .map(|name| {
+                (
+                    SharedString::from(name),
+                    SidebarAction::OpenFile(PathBuf::from(name)),
+                )
+            })
+            .collect();
+        let access = history_list_access(&rows);
+        assert!(access[0].is_some_and(|access| access.matches('a')));
+        assert!(access[1].is_some_and(|access| access.matches('v')));
+        assert_eq!(access[2], None);
+    }
+
+    /// Shell places are kept although no file is there; a real path is not one.
+    #[test]
+    fn shell_places_are_not_dropped_for_a_missing_file() {
+        assert!(virtual_shell_path(Path::new(
+            "::{26EE0668-A00A-44D7-9371-BEB064C98683}"
+        )));
+        assert!(virtual_shell_path(Path::new("shell:RecycleBinFolder")));
+        assert!(!virtual_shell_path(Path::new(r"C:\Windows\notepad.exe")));
+    }
+
+    /// A tab folder that is gone doesn't use up the limit: the next one that is there shows.
+    #[test]
+    fn tab_history_drops_a_missing_folder_and_keeps_the_next_one() {
+        let dir = temp_dir("tabs");
+        let gone = dir.join("gone");
+        let kept = kept_tab_paths(vec![gone, dir.clone()], 1);
+        assert_eq!(kept, vec![dir.clone()]);
+        assert!(kept_tab_paths(vec![dir.clone()], 10).contains(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A shell place has no folder on disk and is still kept in the tabs list.
+    #[test]
+    fn tab_history_keeps_a_shell_place() {
+        let kept = kept_tab_paths(
+            vec![PathBuf::from("::{26EE0668-A00A-44D7-9371-BEB064C98683}")],
+            10,
+        );
+        assert_eq!(kept.len(), 1);
+    }
+
+    /// An answer belongs to the list that asked for it: not another list, and not a list
+    /// reopened after it was cleared.
+    #[test]
+    fn a_tabs_answer_is_taken_only_by_the_list_that_asked() {
+        let tabs = HistorySubmenu {
+            row: Rc::new(Cell::new(0)),
+            list: HistoryList::Tabs,
+            items: Vec::new(),
+            access: Vec::new(),
+            popup: crate::popup::Single::new(),
+            highlighted: None,
+            tabs_read: 7,
+        };
+        assert!(tabs.answers_tabs_read(7));
+        assert!(!tabs.answers_tabs_read(6), "an earlier list's answer");
+        let files = HistorySubmenu {
+            row: Rc::new(Cell::new(1)),
+            list: HistoryList::Files,
+            items: Vec::new(),
+            access: Vec::new(),
+            popup: crate::popup::Single::new(),
+            highlighted: None,
+            tabs_read: 7,
+        };
+        assert!(!files.answers_tabs_read(7), "the other list's answer");
+        let reopened = HistorySubmenu {
+            row: Rc::new(Cell::new(0)),
+            list: HistoryList::Tabs,
+            items: Vec::new(),
+            access: Vec::new(),
+            popup: crate::popup::Single::new(),
+            highlighted: None,
+            tabs_read: 8,
+        };
+        assert!(!reopened.answers_tabs_read(7), "a reopened list's answer");
+    }
+
+    fn temp_dir(what: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let at = std::env::temp_dir().join(format!("arke-menu-{what}-{unique}"));
+        std::fs::create_dir_all(&at).unwrap();
+        at
     }
 }

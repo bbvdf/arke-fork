@@ -11,7 +11,10 @@ use super::rows::{card, choice, command_field, set, sub_row, sub_row_with, switc
 use super::{Page, SettingsPanel};
 use crate::assets::Icon;
 use crate::explorer::drop_policy::DragDefault;
-use crate::settings::{NavScope, Settings, SettingsStore};
+use crate::settings::{
+    FOLDER_MENU_CLICK_CHOICES, FOLDER_MENU_HIDDEN_CHOICES, FOLDER_MENU_LIMIT_CHOICES,
+    FOLDER_MENU_TIMEOUT_CHOICES, NavScope, Settings, SettingsStore,
+};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
 
@@ -105,6 +108,136 @@ on_off_row!(
     Some(t!("settings.folder_menu_preview_desc")),
     "folder-menu-preview",
     folder_menu_preview
+);
+
+/// Whether the folder menu lists hidden items: as the file list does, hidden, or shown.
+pub(super) fn folder_menu_hidden_options() -> [(u8, Cow<'static, str>); 3] {
+    [
+        (FOLDER_MENU_HIDDEN_CHOICES[0], t!("settings.folder_menu_hidden_follow")),
+        (FOLDER_MENU_HIDDEN_CHOICES[1], t!("settings.folder_menu_hidden_hide")),
+        (FOLDER_MENU_HIDDEN_CHOICES[2], t!("settings.folder_menu_hidden_show")),
+    ]
+}
+
+pub(super) fn folder_menu_hidden(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::EyeOff,
+        t!("settings.folder_menu_hidden"),
+        Some(t!("settings.folder_menu_hidden_desc")),
+        choice(
+            "folder-menu-hidden",
+            &folder_menu_hidden_options(),
+            p.s.folder_menu_hidden,
+            |st, v| st.folder_menu_hidden = v,
+            p.ui,
+        ),
+    )
+}
+
+/// The most items one column of the folder menu lists (the mod's `maxItems`).
+pub(super) fn folder_menu_limit_options() -> [(usize, Cow<'static, str>); 5] {
+    FOLDER_MENU_LIMIT_CHOICES.map(|count| (count, Cow::Owned(count.to_string())))
+}
+
+pub(super) fn folder_menu_limit(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Subfolders,
+        t!("settings.folder_menu_limit"),
+        Some(t!("settings.folder_menu_limit_desc")),
+        choice(
+            "folder-menu-limit",
+            &folder_menu_limit_options(),
+            p.s.folder_menu_limit,
+            |st, v| st.folder_menu_limit = v,
+            p.ui,
+        ),
+    )
+}
+
+/// How long a folder's column may take to read (the mod's `timeoutSeconds`).
+pub(super) fn folder_menu_timeout_options() -> [(u64, Cow<'static, str>); 4] {
+    FOLDER_MENU_TIMEOUT_CHOICES.map(|secs| (secs, Cow::Owned(format!("{secs} s"))))
+}
+
+pub(super) fn folder_menu_timeout(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::History,
+        t!("settings.folder_menu_timeout"),
+        Some(t!("settings.folder_menu_timeout_desc")),
+        choice(
+            "folder-menu-timeout",
+            &folder_menu_timeout_options(),
+            p.s.folder_menu_timeout,
+            |st, v| st.folder_menu_timeout = v,
+            p.ui,
+        ),
+    )
+}
+
+/// What clicking a folder in the folder menu does (the mod's `clickAction`).
+pub(super) fn folder_menu_click_options() -> [(u8, Cow<'static, str>); 3] {
+    [
+        (FOLDER_MENU_CLICK_CHOICES[0], t!("settings.folder_menu_click_here")),
+        (FOLDER_MENU_CLICK_CHOICES[1], t!("settings.folder_menu_click_new_tab")),
+        (FOLDER_MENU_CLICK_CHOICES[2], t!("settings.folder_menu_click_nothing")),
+    ]
+}
+
+pub(super) fn folder_menu_click(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Menu,
+        t!("settings.folder_menu_click"),
+        Some(t!("settings.folder_menu_click_desc")),
+        choice(
+            "folder-menu-click",
+            &folder_menu_click_options(),
+            p.s.folder_menu_click,
+            |st, v| st.folder_menu_click = v,
+            p.ui,
+        ),
+    )
+}
+
+/// What middle-clicking a folder in the folder menu does (the mod's `middleClickAction`).
+pub(super) fn folder_menu_middle_options() -> [(u8, Cow<'static, str>); 3] {
+    [
+        (FOLDER_MENU_CLICK_CHOICES[0], t!("settings.folder_menu_click_here")),
+        (FOLDER_MENU_CLICK_CHOICES[1], t!("settings.folder_menu_click_new_tab")),
+        (FOLDER_MENU_CLICK_CHOICES[2], t!("settings.folder_menu_click_nothing")),
+    ]
+}
+
+pub(super) fn folder_menu_middle(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Menu,
+        t!("settings.folder_menu_middle"),
+        Some(t!("settings.folder_menu_middle_desc")),
+        choice(
+            "folder-menu-middle",
+            &folder_menu_middle_options(),
+            p.s.folder_menu_middle,
+            |st, v| st.folder_menu_middle = v,
+            p.ui,
+        ),
+    )
+}
+
+on_off_row!(
+    folder_menu_preview_shift,
+    Icon::Preview,
+    t!("settings.folder_menu_preview_shift"),
+    Some(t!("settings.folder_menu_preview_shift_desc")),
+    "folder-menu-preview-shift",
+    folder_menu_preview_shift
+);
+
+on_off_row!(
+    folder_menu_preview_info,
+    Icon::Info,
+    t!("settings.folder_menu_preview_info"),
+    Some(t!("settings.folder_menu_preview_info_desc")),
+    "folder-menu-preview-info",
+    folder_menu_preview_info
 );
 
 /// "Show thumbnails"; network locations have a line of their own under it.

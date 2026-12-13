@@ -869,6 +869,32 @@ pub(crate) struct Settings {
     pub(crate) folder_menu_hover: bool,
     /// A file row in the folder menu shows its preview once the pointer rests on it.
     pub(crate) folder_menu_preview: bool,
+    /// Hidden items in the folder menu's lists: 0 follows the file list's "Show hidden items",
+    /// 1 hides them, 2 shows them (the Explorer Folder Hover Menu mod's `showHidden`).
+    pub(crate) folder_menu_hidden: u8,
+    /// The most items one folder's column in the folder menu lists; the rest is cut short (the
+    /// mod's `maxItems`, 200).
+    pub(crate) folder_menu_limit: usize,
+    /// How long a folder in the folder menu may take to read before its column gives up, in
+    /// seconds (the mod's `timeoutSeconds`, 5).
+    pub(crate) folder_menu_timeout: u64,
+    /// What left-clicking a folder in the folder menu does: 0 opens it here, 1 in a new tab, 2
+    /// nothing (the mod's `clickAction`, `currentWindow` by default).
+    pub(crate) folder_menu_click: u8,
+    /// What middle-clicking a folder in the folder menu does: same values as
+    /// [`Self::folder_menu_click`]; a new tab by default (the mod's `middleClickAction`).
+    pub(crate) folder_menu_middle: u8,
+    /// A file's preview in the folder menu waits for Shift: with the previews on, it shows only
+    /// while Shift is held; with them off, holding Shift hides them while it is held (the mod's
+    /// `previewWithShift`, off by default).
+    pub(crate) folder_menu_preview_shift: bool,
+    /// The file info footer of a folder menu preview: dimensions, size or encoding (the mod's
+    /// `previewShowInfo`, on by default).
+    pub(crate) folder_menu_preview_info: bool,
+    /// Programs that closed, newest first, with when (UNIX milliseconds): the mod's "launched
+    /// programs". Persisted only; `workspace/program_history.rs` records them and
+    /// `sidebar/menu.rs` lists them.
+    pub(crate) program_history: Vec<(PathBuf, u64)>,
     /// The folders of the tabs opened most recently, newest first, across restarts: the
     /// history button's tabs.
     pub(crate) recent_tabs: Vec<std::path::PathBuf>,
@@ -1212,6 +1238,14 @@ impl Default for Settings {
             history_files_max: 12,
             folder_menu_hover: true,
             folder_menu_preview: true,
+            folder_menu_hidden: 0,
+            folder_menu_limit: 200,
+            folder_menu_timeout: 5,
+            folder_menu_click: 0,
+            folder_menu_middle: 1,
+            folder_menu_preview_shift: false,
+            folder_menu_preview_info: true,
+            program_history: Vec::new(),
             recent_tabs: Vec::new(),
             new_tab: NewTabAction::default(),
             last_tab: LastTabAction::default(),
@@ -1355,7 +1389,38 @@ const NET_PLACES_MAX: usize = 6;
 /// Most removed shares remembered; the oldest removal is forgotten first.
 const NET_PLACES_REMOVED_MAX: usize = 100;
 
+/// The choices the folder menu's five dropdowns offer. `settings/read.rs` keeps a file's value
+/// on one of them and the Settings cards offer exactly these; another number (a later version's,
+/// or a hand edit) falls back to the setting's default.
+pub(crate) const FOLDER_MENU_HIDDEN_CHOICES: [u8; 3] = [0, 1, 2];
+pub(crate) const FOLDER_MENU_LIMIT_CHOICES: [usize; 5] = [50, 100, 200, 500, 1000];
+pub(crate) const FOLDER_MENU_TIMEOUT_CHOICES: [u64; 4] = [2, 5, 10, 30];
+pub(crate) const FOLDER_MENU_CLICK_CHOICES: [u8; 3] = [0, 1, 2];
+
 impl Settings {
+    /// Keeps the folder menu's dropdown settings on a choice this version offers, with the
+    /// default where the file holds another number: a dropdown with no matching entry would
+    /// show nothing, and the menu itself would not know where a click goes. Run when settings
+    /// are read.
+    pub(crate) fn keep_folder_menu_choices(&mut self) {
+        let defaults = Self::default();
+        if !FOLDER_MENU_HIDDEN_CHOICES.contains(&self.folder_menu_hidden) {
+            self.folder_menu_hidden = defaults.folder_menu_hidden;
+        }
+        if !FOLDER_MENU_LIMIT_CHOICES.contains(&self.folder_menu_limit) {
+            self.folder_menu_limit = defaults.folder_menu_limit;
+        }
+        if !FOLDER_MENU_TIMEOUT_CHOICES.contains(&self.folder_menu_timeout) {
+            self.folder_menu_timeout = defaults.folder_menu_timeout;
+        }
+        if !FOLDER_MENU_CLICK_CHOICES.contains(&self.folder_menu_click) {
+            self.folder_menu_click = defaults.folder_menu_click;
+        }
+        if !FOLDER_MENU_CLICK_CHOICES.contains(&self.folder_menu_middle) {
+            self.folder_menu_middle = defaults.folder_menu_middle;
+        }
+    }
+
     /// Default sort from settings.
     pub(crate) fn default_sort(&self) -> SortSpec {
         SortSpec::by(
@@ -1734,8 +1799,9 @@ impl SettingsStore {
         cx.try_global::<GlobalSettings>().map(|g| g.0.clone())
     }
 
-    /// Applies the loaded file, keeping folders visited in the few milliseconds since startup, and
-    /// writes it if that added any.
+    /// Applies the loaded file, keeping what this start recorded in the few milliseconds since
+    /// startup (folders visited, tabs opened, programs that closed), and writing the file back
+    /// when it was behind. Without it an empty or older file would be written back over them.
     fn merge_loaded(&mut self, mut loaded: Settings, cx: &mut Context<Self>) {
         self.loaded = true;
         self.last_session_folder = loaded.recent.first().cloned();
@@ -1743,15 +1809,45 @@ impl SettingsStore {
         // What this start found out about RedirectionGuard, written like any change.
         loaded.redirection_guard_by_policy =
             crate::platform::sys::remembered_redirection_policy(loaded.redirection_guard_by_policy);
-        for path in self.settings.recent.iter().rev() {
-            loaded.remember(path);
-        }
+        Self::merge_start_records(&mut loaded, &self.settings);
         let merged = loaded != file;
         self.settings = loaded;
         cx.notify();
         if merged {
             self.schedule_save(cx);
         }
+    }
+
+    /// Keeps what this start recorded before the file was read (`memory`) in `loaded`: the
+    /// folders visited, the history button's tabs and the programs that closed. A window opens
+    /// and starts recording at once while the file is read in the background; the file being
+    /// newer is not the case here, what this start saw is.
+    fn merge_start_records(loaded: &mut Settings, memory: &Settings) {
+        // `remember` keeps the newest first and one of each.
+        for path in memory.recent.iter().rev() {
+            loaded.remember(path);
+        }
+        // The tabs opened before the read are newer than the file's: first, each once (the
+        // spellings a folder may have are the same folder), and kept to the setting's count.
+        let mut tabs: Vec<PathBuf> =
+            Vec::with_capacity(memory.recent_tabs.len() + loaded.recent_tabs.len());
+        for path in memory.recent_tabs.iter().chain(loaded.recent_tabs.iter()) {
+            if tabs
+                .iter()
+                .any(|kept| crate::explorer::same_folder(kept, path))
+            {
+                continue;
+            }
+            tabs.push(path.clone());
+        }
+        tabs.truncate(loaded.history_tabs_max.max(1));
+        loaded.recent_tabs = tabs;
+        // The scan's own merge: newest first, one entry per program, the newer time wins, and
+        // bounded, so the file's older copy of a close never replaces the newer one.
+        crate::workspace::program_history::remember(
+            &mut loaded.program_history,
+            &memory.program_history,
+        );
     }
 
     /// Pretends the settings file was read (tests use memory-only settings).
@@ -1763,7 +1859,8 @@ impl SettingsStore {
 
     /// Changes settings: applies now, writes the file in the background shortly after. Until the
     /// file is read only memory changes: a write then would replace the user's settings with the
-    /// defaults (the folders visited meanwhile are kept by [`Self::merge_loaded`]).
+    /// defaults (the folders, tabs and programs recorded meanwhile are kept by
+    /// [`Self::merge_loaded`]).
     pub(crate) fn update(&mut self, f: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let before = self.settings.clone();
         f(&mut self.settings);
@@ -4068,5 +4165,209 @@ mod tests {
             serde_json::json!([1, 2])
         );
         assert_eq!(settings.remote_places[1].other["label"], "A");
+    }
+
+    /// The folder menu's settings start where the mod's default: hidden items follow the file
+    /// list, 200 items per folder, 5 seconds to read, a left click opens here and a middle click
+    /// in a new tab, previews not turned around by Shift and their info footer on; no program
+    /// history is kept until the menu records one.
+    #[test]
+    fn folder_menu_settings_start_like_the_mods() {
+        let s = Settings::default();
+        assert_eq!(
+            (
+                s.folder_menu_hidden,
+                s.folder_menu_limit,
+                s.folder_menu_timeout,
+                s.folder_menu_click,
+                s.folder_menu_middle,
+            ),
+            (0, 200, 5, 0, 1)
+        );
+        assert!(!s.folder_menu_preview_shift && s.folder_menu_preview_info);
+        assert!(s.program_history.is_empty());
+    }
+
+    /// The folder menu's settings and the programs the history button remembers are written and
+    /// read back; a file from before them keeps the defaults.
+    #[test]
+    fn folder_menu_settings_and_program_history_survive_a_save() {
+        let path = Path::new("settings.json");
+        let s = Settings {
+            folder_menu_hidden: 2,
+            folder_menu_limit: 500,
+            folder_menu_timeout: 30,
+            folder_menu_click: 1,
+            folder_menu_middle: 2,
+            folder_menu_preview_shift: true,
+            folder_menu_preview_info: false,
+            program_history: vec![
+                (PathBuf::from(r"C:\Windows\notepad.exe"), 1_700_000_000),
+                (PathBuf::from(r"D:\tools\git.exe"), 1_600_000_000),
+            ],
+            ..Settings::default()
+        };
+        let saved = serde_json::to_vec(&s).unwrap();
+        let back = parse_settings(&saved, path).unwrap();
+        assert_eq!(
+            (
+                back.folder_menu_hidden,
+                back.folder_menu_limit,
+                back.folder_menu_timeout,
+                back.folder_menu_click,
+                back.folder_menu_middle,
+                back.folder_menu_preview_shift,
+                back.folder_menu_preview_info,
+            ),
+            (2, 500, 30, 1, 2, true, false)
+        );
+        assert_eq!(back.program_history, s.program_history);
+
+        // A file from before these settings: each keeps its default.
+        let old = parse_settings(br#"{"folder_menu_hover": false}"#, path).unwrap();
+        assert_eq!(
+            (
+                old.folder_menu_hidden,
+                old.folder_menu_limit,
+                old.folder_menu_timeout,
+                old.folder_menu_click,
+                old.folder_menu_middle,
+                old.folder_menu_preview_shift,
+                old.folder_menu_preview_info,
+            ),
+            (0, 200, 5, 0, 1, false, true)
+        );
+        assert!(old.program_history.is_empty());
+    }
+
+    /// A window opens and starts recording tabs and programs before the settings file is read
+    /// (the usual start: the read is in the background). Reading the file must keep what this
+    /// start recorded, not replace it with the older file and write that back over it.
+    #[test]
+    fn a_late_settings_read_keeps_this_starts_tabs_and_programs() {
+        let mut loaded = Settings::default();
+        loaded.recent = vec![PathBuf::from(r"C:\before")];
+        loaded.recent_tabs = vec![
+            PathBuf::from(r"C:\file-tab"),
+            PathBuf::from(r"C:\both-tab"),
+        ];
+        loaded.program_history = vec![
+            (PathBuf::from(r"C:\both.exe"), 1_000),
+            (PathBuf::from(r"C:\file.exe"), 900),
+        ];
+        // What this start did while the file was being read: a folder visited, tabs opened and
+        // a program that closed.
+        let mut memory = Settings::default();
+        memory.recent = vec![PathBuf::from(r"C:\visited")];
+        memory.recent_tabs = vec![
+            PathBuf::from(r"C:\start-tab"),
+            PathBuf::from(r"c:\BOTH-TAB"),
+        ];
+        memory.program_history = vec![
+            (PathBuf::from(r"C:\both.exe"), 2_000),
+            (PathBuf::from(r"C:\closed.exe"), 1_500),
+        ];
+
+        SettingsStore::merge_start_records(&mut loaded, &memory);
+
+        // The folder visited and the tabs opened before the read are newer: first, each once.
+        assert_eq!(loaded.recent[0], PathBuf::from(r"C:\visited"));
+        assert_eq!(
+            loaded.recent_tabs,
+            [
+                PathBuf::from(r"C:\start-tab"),
+                PathBuf::from(r"c:\BOTH-TAB"),
+                PathBuf::from(r"C:\file-tab"),
+            ]
+        );
+        // The newer close of a program the file also has wins; the file's others are kept.
+        assert_eq!(
+            loaded.program_history,
+            [
+                (PathBuf::from(r"C:\both.exe"), 2_000),
+                (PathBuf::from(r"C:\closed.exe"), 1_500),
+                (PathBuf::from(r"C:\file.exe"), 900),
+            ]
+        );
+
+        // A first run: the file is empty, and what this start recorded is what gets written.
+        let mut first_run = Settings::default();
+        SettingsStore::merge_start_records(&mut first_run, &memory);
+        assert_eq!(first_run.recent_tabs, memory.recent_tabs);
+        assert_eq!(
+            first_run.program_history,
+            [
+                (PathBuf::from(r"C:\both.exe"), 2_000),
+                (PathBuf::from(r"C:\closed.exe"), 1_500),
+            ]
+        );
+    }
+
+    /// The tab history read from the file is kept to the setting's count after merging what this
+    /// start opened: the newest (this start's) survive.
+    #[test]
+    fn a_late_settings_read_keeps_the_tab_history_bounded() {
+        let mut loaded = Settings::default();
+        loaded.history_tabs_max = 2;
+        loaded.recent_tabs = vec![PathBuf::from(r"C:\f1"), PathBuf::from(r"C:\f2")];
+        let mut memory = Settings::default();
+        memory.recent_tabs = vec![PathBuf::from(r"C:\m1"), PathBuf::from(r"C:\m2")];
+
+        SettingsStore::merge_start_records(&mut loaded, &memory);
+
+        assert_eq!(
+            loaded.recent_tabs,
+            [PathBuf::from(r"C:\m1"), PathBuf::from(r"C:\m2")]
+        );
+    }
+
+    /// The history button's counts take 1 to 100; a file outside that is kept in range instead of
+    /// making the whole file unreadable.
+    #[test]
+    fn history_counts_are_kept_between_one_and_a_hundred() {
+        let path = Path::new("settings.json");
+        let load = |json: &[u8]| parse_settings(json, path).unwrap();
+        let inside = load(br#"{"history_tabs_max": 1, "history_files_max": 100}"#);
+        assert_eq!((inside.history_tabs_max, inside.history_files_max), (1, 100));
+        let outside = load(br#"{"history_tabs_max": 0, "history_files_max": 400}"#);
+        assert_eq!((outside.history_tabs_max, outside.history_files_max), (1, 100));
+    }
+
+    /// The folder menu's five dropdowns keep a file's choice on a value they offer: another
+    /// number (a later version's, a hand edit) falls back to the setting's default, so its card
+    /// shows a word and the menu acts on a value it knows. The values the cards offer are kept.
+    #[test]
+    fn folder_menu_choices_fall_back_to_the_defaults() {
+        let path = Path::new("settings.json");
+        let load = |json: &[u8]| parse_settings(json, path).unwrap();
+        let unknown = load(
+            br#"{"folder_menu_hidden": 9, "folder_menu_limit": 123, "folder_menu_timeout": 7,
+                 "folder_menu_click": 7, "folder_menu_middle": 9}"#,
+        );
+        assert_eq!(
+            (
+                unknown.folder_menu_hidden,
+                unknown.folder_menu_limit,
+                unknown.folder_menu_timeout,
+                unknown.folder_menu_click,
+                unknown.folder_menu_middle,
+            ),
+            (0, 200, 5, 0, 1)
+        );
+        // The ends of each card's list are choices too.
+        let known = load(
+            br#"{"folder_menu_hidden": 2, "folder_menu_limit": 50, "folder_menu_timeout": 30,
+                 "folder_menu_click": 2, "folder_menu_middle": 0}"#,
+        );
+        assert_eq!(
+            (
+                known.folder_menu_hidden,
+                known.folder_menu_limit,
+                known.folder_menu_timeout,
+                known.folder_menu_click,
+                known.folder_menu_middle,
+            ),
+            (2, 50, 30, 2, 0)
+        );
     }
 }

@@ -1567,6 +1567,8 @@ impl Shell for WinShell {
         links.sort_by_key(|l| std::cmp::Reverse(l.1));
         let mut out: Vec<crate::home::RecentFile> = Vec::new();
         for (link, used) in links {
+            // `limit` is only compared, never allocated for: `usize::MAX` reads every shortcut
+            // the Recent folder holds (the history menu's full list).
             if out.len() >= limit {
                 break;
             }
