@@ -1769,6 +1769,18 @@ pub(in crate::workspace) fn preview_content(read: PreviewRead) -> PreviewContent
     }
 }
 
+#[test]
+fn preview_pixels_use_bgra_and_keep_alpha() {
+    let rgba = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 7, 240, 128]).unwrap();
+    let PreviewContent::Image { image, size, .. } = preview_content(PreviewRead::Image {
+        rgba,
+        size: (800, 400),
+        bytes: 42,
+    }) else { panic!("missing image") };
+    assert_eq!(size, (800, 400));
+    assert_eq!(image.as_bytes(0).unwrap(), &[0, 0, 255, 255, 240, 7, 0, 128]);
+}
+
 /// A column that is still being read: one gray row that says so, replaced when the read lands.
 fn loading_level(path: PathBuf) -> FolderLevel {
     FolderLevel {
