@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, SharedString, Window, div, img, prelude::*, svg,
+    AnimationExt as _, AnyElement, App, Bounds, Context, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, SharedString, Window, div, img, prelude::*, svg,
 };
 use rust_i18n::t;
 
@@ -986,7 +986,12 @@ impl Workspace {
 
     /// A letter or digit: finds the next row in the keys' column whose name starts with it, as a
     /// Windows menu's type-ahead does. Any key shows the row that is on.
-    fn folder_menu_letter(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn folder_menu_letter(
+        &mut self,
+        event: &KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mods = event.keystroke.modifiers;
         if mods.control || mods.alt || mods.platform || mods.function {
             return;
