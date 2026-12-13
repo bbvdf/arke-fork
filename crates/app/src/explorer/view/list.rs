@@ -22,7 +22,8 @@ use gpui::{
 use super::super::drop_policy::Role;
 use super::super::layout;
 use super::super::{
-    DragPreview, DraggedFiles, DropPlace, ErrorAction, Explorer, GoUp, Look, ViewMode,
+    DragPreview, DraggedFiles, DropPlace, ErrorAction, Explorer, ExplorerEvent, GoUp, Look,
+    ViewMode,
 };
 use super::accept_drops_into;
 use super::cells::{
@@ -506,6 +507,10 @@ impl Explorer {
                     .map(|(_, rename)| rename.clone());
                 let is_selected = self.selection.contains(&entry.name);
                 let is_cursor = cursor == Some(ix) && !(single && is_selected);
+                // A folder row carries the expand button; its menu lists what is inside it.
+                let folder_path = (file_kind(entry) == FileKind::Folder)
+                    .then(|| self.current_path().map(|dir| dir.join(&*entry.name)))
+                    .flatten();
                 let check = self
                     .display
                     .show_checkboxes
@@ -529,6 +534,45 @@ impl Explorer {
                     .when(is_cut, |d| d.opacity(0.5))
                     // Just copied: a flash over the row's wash, under its content.
                     .children(copied.map(|serial| copy_flash(serial, false)))
+                    // A folder's expand button (the Folder Hover Menu mod's): shown while the
+                    // pointer is on the row, it opens the folder's contents menu.
+                    .when_some(folder_path, |d, path| {
+                        d.child(
+                            div()
+                                .id(("row-expand", ix))
+                                .absolute()
+                                .bottom(theme::s_2())
+                                .right(theme::s_2())
+                                .invisible()
+                                .group_hover(Self::check_group(ix), gpui::Styled::visible)
+                                .size(theme::icon())
+                                .flex_none()
+                                .rounded(theme::r_4())
+                                .border_1()
+                                .border_color(theme::line())
+                                .bg(theme::overlay())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::wash_strong()))
+                                .child(
+                                    svg()
+                                        .path(Icon::ChevronRight.path())
+                                        .size(theme::icon_sm())
+                                        .text_color(theme::text()),
+                                )
+                                .on_click(cx.listener(
+                                    move |_this, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(ExplorerEvent::FolderContentsMenu {
+                                            path: path.clone(),
+                                            position: window.mouse_position(),
+                                        });
+                                    },
+                                )),
+                        )
+                    })
                     .child(
                         self.name_block()
                             .children(check)
@@ -810,6 +854,10 @@ impl Explorer {
                         let image = images.get(k).cloned().flatten();
                         let known = known_folders.get(k).copied().flatten();
                         let play = self.play_mark(entry, image.as_deref(), shares, tile);
+                        // A folder tile carries the same expand button a row has.
+                        let folder_path = (file_kind(entry) == FileKind::Folder)
+                            .then(|| self.current_path().map(|dir| dir.join(&*entry.name)))
+                            .flatten();
                         let label = self.tile_label(ix, entry, rename_input, cx);
                         // Folder compare badge (top-right) and check box (top-left)
                         let badge =
@@ -877,6 +925,43 @@ impl Explorer {
                                     })
                                     .children(play),
                             )
+                            .when_some(folder_path, |d, path| {
+                                d.child(
+                                    div()
+                                        .id(("tile-expand", ix))
+                                        .absolute()
+                                        .bottom(theme::s_2())
+                                        .right(theme::s_2())
+                                        .invisible()
+                                        .group_hover(Self::check_group(ix), gpui::Styled::visible)
+                                        .size(theme::icon())
+                                        .flex_none()
+                                        .rounded(theme::r_4())
+                                        .border_1()
+                                        .border_color(theme::line())
+                                        .bg(theme::overlay())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::wash_strong()))
+                                        .child(
+                                            svg()
+                                                .path(Icon::ChevronRight.path())
+                                                .size(theme::icon_sm())
+                                                .text_color(theme::text()),
+                                        )
+                                        .on_click(cx.listener(
+                                            move |_this, _: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                cx.emit(ExplorerEvent::FolderContentsMenu {
+                                                    path: path.clone(),
+                                                    position: window.mouse_position(),
+                                                });
+                                            },
+                                        )),
+                                )
+                            })
                             .child(label)
                             // Last: GPUI paints in order, so they cover the thumbnail (#746).
                             .children(check)

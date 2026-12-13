@@ -398,6 +398,9 @@ pub(crate) struct Workspace {
     /// The window's small menu while open: a place's or heading's in the sidebar, a tab's, or the
     /// back or forward history. Drawn in a window of its own, which finds it here (`popup.rs`).
     menu: Option<sidebar::SidebarMenu>,
+    /// The file list's folder contents menu (`sidebar/folder_menu.rs`): a folder row's expand
+    /// button opens it. Drawn in a window of its own, which finds it here.
+    folder_menu: Option<sidebar::FolderMenu>,
     /// Redraws the window when a shell icon a menu row waits for arrives.
     menu_icon_watch: Option<Subscription>,
     /// Where the keyboard was when that menu took it, given back once it closes (#795), and the
@@ -657,6 +660,7 @@ impl Workspace {
             active: 0,
             sidebar,
             menu: None,
+            folder_menu: None,
             menu_icon_watch: None,
             menu_return: None,
             split_cue: (None, crate::motion::Cue::default()),

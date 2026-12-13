@@ -44,6 +44,7 @@ use gpui::px;
 
 mod actions;
 mod favorites;
+mod folder_menu;
 mod layout;
 mod menu;
 mod pin_drag;
@@ -54,6 +55,7 @@ mod tree;
 
 pub(super) use favorites::favorite_tiles;
 pub(super) use layout::{SectionRuns, TABS_GIVE_WAY, scrolling};
+pub(super) use folder_menu::FolderMenu;
 pub(super) use menu::{MenuFor, SidebarMenu, file_menu};
 pub(super) use sections::{section_hidden, section_menu};
 pub(super) use tabs::tab_layout_button;
@@ -114,8 +116,8 @@ pub(super) enum SidebarAction {
     History(HistoryList),
     /// A history list with nothing in it: one gray row that says so, as the mod's menu has.
     HistoryEmpty(HistoryList),
-    /// A folder in the history menu's columns: hovering or clicking it opens its contents in the
-    /// column beside it, as the folder menus do, instead of opening it in a tab.
+    /// A folder in the contents menu's columns (`sidebar/folder_menu.rs`): its own button opens
+    /// its contents in the column beside it; pressing the row itself opens it in a tab.
     FolderInMenu(PathBuf),
     /// Forgets the tabs the history menu lists.
     ClearTabHistory,

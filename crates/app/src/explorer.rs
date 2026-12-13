@@ -683,6 +683,12 @@ pub(crate) enum ExplorerEvent {
         path: PathBuf,
         position: gpui::Point<Pixels>,
     },
+    /// The expand button on a folder row of the file list (`explorer/view/list.rs`, the Folder
+    /// Hover Menu mod's): the workspace opens the folder's contents menu there.
+    FolderContentsMenu {
+        path: PathBuf,
+        position: gpui::Point<Pixels>,
+    },
     /// Right-click (or Shift+F10) on the pane bar: the workspace shows the menu that arranges it
     /// (`workspace/arrange.rs`), for `item` (`None`: the bar itself) among `shown`, the items of
     /// its segment drawn now; `by_key`: opened from the keyboard.
