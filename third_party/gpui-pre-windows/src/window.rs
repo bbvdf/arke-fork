@@ -1956,6 +1956,17 @@ unsafe extern "system" fn window_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    struct SlowMessage(u32, std::time::Instant);
+    impl Drop for SlowMessage {
+        fn drop(&mut self) {
+            let us = self.1.elapsed().as_micros();
+            if us >= 20_000 {
+                gpui::arke_tick("window_message", self.0 as u64);
+                gpui::arke_tick("procedure_us", us as u64);
+            }
+        }
+    }
+    let _timing = SlowMessage(msg, std::time::Instant::now());
     if msg == WM_NCCREATE {
         let window_params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let window_creation_context = window_params.lpCreateParams as *mut WindowCreateContext;

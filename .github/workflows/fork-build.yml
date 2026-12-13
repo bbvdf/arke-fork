@@ -56,3 +56,9 @@ jobs:
       - name: check tests
         shell: bash
         run: cargo check --locked -p arke-app --tests --target x86_64-pc-windows-msvc
+      - name: Run history and folder menu tests
+        shell: bash
+        run: >-
+          cargo test --locked -p arke-app --lib --target x86_64-pc-windows-msvc --
+          workspace::program_history:: workspace::sidebar::menu::
+          workspace::sidebar::folder_menu:: workspace::file_preview::
