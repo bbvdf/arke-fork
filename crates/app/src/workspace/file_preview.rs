@@ -262,6 +262,10 @@ impl Workspace {
         let Some(preview) = self.file_preview.as_mut() else {
             return;
         };
+        // Show once at its final size, without a loading popup that grows into the image.
+        if matches!(&preview.content, PreviewContent::Loading) {
+            return;
+        }
         preview.popup.ensure(
             || crate::popup::Anchor::At(at.0, at.1),
             Self::file_preview_slot,

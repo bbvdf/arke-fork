@@ -783,6 +783,10 @@ impl Workspace {
         else {
             return;
         };
+        // Show once at its final size, without a loading popup that grows into the image.
+        if matches!(&preview.content, PreviewContent::Loading) {
+            return;
+        }
         preview.popup.ensure_in(
             &group,
             || crate::popup::Anchor::Beside {
@@ -1752,7 +1756,11 @@ pub(in crate::workspace) enum PreviewContent {
 pub(in crate::workspace) fn preview_content(read: PreviewRead) -> PreviewContent {
     match read {
         PreviewRead::Image { rgba, size, bytes } => PreviewContent::Image {
-            image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(rgba)])),
+            image: crate::media::to_render_image(arke_core::thumbs::Thumbnail {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba: rgba.into_raw(),
+            }).expect("an RGBA image has a complete pixel buffer"),
             size,
             bytes,
         },
