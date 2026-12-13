@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use arke_core::filetype::FileKind;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, KeyDownEvent, MouseDownEvent, Pixels, Point, SharedString,
-    Window, div, img, prelude::*, px, svg,
+    AnimationExt as _, AnyElement, App, ClickEvent, Context, KeyDownEvent, MouseDownEvent, Pixels,
+    Point, SharedString, Window, div, img, prelude::*, px, svg,
 };
 use rust_i18n::t;
 
