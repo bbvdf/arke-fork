@@ -1578,10 +1578,10 @@ impl Workspace {
 
     /// The rows of a history list: the way back, then the closed tabs or the recent files.
     fn history_rows(&self, list: HistoryList, cx: &mut Context<Self>) -> Vec<SidebarRow> {
-        let (tabs_max, files_max, opened_folders) = {
+        let (tabs_max, files_max) = {
             let store = SettingsStore::global(cx);
             let s = &store.read(cx).settings;
-            (s.history_tabs_max, s.history_files_max, s.recent.clone())
+            (s.history_tabs_max, s.history_files_max)
         };
         // No row back: the history menu is used like the Explorer History Menu mod's, whose
         // lists have no "back" either; closing and reopening the button gets the other list.
@@ -1591,14 +1591,9 @@ impl Workspace {
             // mod records them the same way): the tads still open come after, so the list is
             // never empty on a fresh start.
             HistoryList::Tabs => {
+                // The tabs opened, as the Explorer History Menu mod records them: not every
+                // folder navigated in a tab (that is `settings.recent`, another list).
                 let mut paths: Vec<PathBuf> = self.recent_tabs.iter().take(tabs_max).cloned().collect();
-                // The folders Arke itself remembers opening, so the list isn't empty on the
-                // first run of a build that records tab history from now on.
-                for folder in opened_folders {
-                    if !paths.iter().any(|p| crate::explorer::same_folder(p, &folder)) {
-                        paths.push(folder);
-                    }
-                }
                 for tab in &self.tabs {
                     let Some(path) = tab.view().read(cx).display_path().map(Path::to_path_buf) else {
                         continue;
