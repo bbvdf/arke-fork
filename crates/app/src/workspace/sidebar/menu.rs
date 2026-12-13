@@ -115,7 +115,7 @@ pub(in crate::workspace) fn folder_rows(path: &Path) -> Vec<SidebarRow> {
 
 /// `text` past `max` characters with its middle cut out, both ends kept: the end of a long name
 /// tells more than its beginning.
-fn truncate_middle(text: &str, max: usize) -> String {
+pub(super) fn truncate_middle(text: &str, max: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max {
         return text.to_owned();
