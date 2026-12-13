@@ -697,7 +697,7 @@ impl Workspace {
         // the pointer would sit on the menu's rows.
         self.close_folder_menu(window, cx);
         let view = self.active_view().clone();
-        let _ = view.update_in(cx, |explorer, window, cx| {
+        view.update(cx, |explorer, cx| {
             explorer.open_shell_context_menu(path, is_dir, screen, window, cx);
         });
     }
