@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, MouseDownEvent, Pixels, Point, Window, div, img, prelude::*, svg,
+    AnyElement, App, Context, MouseDownEvent, Pixels, Point, SharedString, Window, div, img,
+    prelude::*, svg,
 };
 use rust_i18n::t;
 
 use super::menu::{folder_rows, menu_glyph, truncate_middle};
 use super::{HistoryList, SidebarAction, SidebarRow, row};
 use crate::a11y::A11yExt as _;
+use crate::assets::Icon;
 use crate::explorer::{MenuConfirm, MenuDismiss, MenuDown, MenuLeft, MenuRight, MenuUp};
 use crate::theme::{self, UiFont as _};
 use crate::workspace::Workspace;
@@ -52,6 +54,15 @@ const PREVIEW_IMAGE_TYPES: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp
 enum RowHover {
     Folder(PathBuf),
     File(PathBuf),
+}
+
+/// The folder menu's two settings: whether a folder's column opens while the pointer rests on its
+/// row, and whether a file's preview shows then.
+fn menu_settings(cx: &App) -> (bool, bool) {
+    crate::settings::SettingsStore::try_global(cx).map_or((true, true), |store| {
+        let settings = &store.read(cx).settings;
+        (settings.folder_menu_hover, settings.folder_menu_preview)
+    })
 }
 
 /// One folder's contents menu, as the file list opens it.
@@ -626,6 +637,7 @@ impl Workspace {
         let menu = self.folder_menu.as_ref()?;
         let owner = menu.popup.owner();
         let highlighted = menu.highlighted;
+        let (hover_opens, previews) = menu_settings(cx);
         let mut columns: Vec<AnyElement> = Vec::with_capacity(menu.levels.len());
         for (level_ix, level) in menu.levels.iter().enumerate() {
             let actions: Vec<SidebarAction> = level
@@ -646,12 +658,19 @@ impl Workspace {
                     _ => None,
                 };
                 // A folder row opens its column; a file row shows its preview and closes the
-                // columns past it. A rest on either does that after its delay; the loading row
-                // does neither.
+                // columns past it. A rest on either does that after its delay, when the settings
+                // allow it; the loading row does neither.
                 let opens = matches!(action, SidebarAction::FolderInMenu(_));
                 let hovers: Option<RowHover> = match &action {
-                    SidebarAction::FolderInMenu(path) => Some(RowHover::Folder(path.clone())),
-                    SidebarAction::OpenFile(path) => Some(RowHover::File(path.clone())),
+                    SidebarAction::FolderInMenu(path) if hover_opens => {
+                        Some(RowHover::Folder(path.clone()))
+                    }
+                    SidebarAction::OpenFile(path) if previews => Some(RowHover::File(path.clone())),
+                    _ => None,
+                };
+                // Hover off: the folder row's own button opens its column, as it did before.
+                let open_path = match &action {
+                    SidebarAction::FolderInMenu(path) if !hover_opens => Some(path.clone()),
                     _ => None,
                 };
                 let glyph = if shell_icon.is_some() {
@@ -660,9 +679,11 @@ impl Workspace {
                     menu_glyph(&action)
                 };
                 let lit = highlighted == Some((level_ix, ix));
+                let group: SharedString = format!("folder-menu-row-{level_ix}-{ix}").into();
                 rows.push(
                     div()
                         .id(("folder-menu-item", level_ix * 1000 + ix))
+                        .group(group.clone())
                         .a11y_menu_item(label.clone(), enabled, false, opens)
                         .relative()
                         .h(theme::h_ctl_sm() + theme::s_4())
@@ -693,6 +714,41 @@ impl Workspace {
                                 })),
                         )
                         .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .when_some(open_path, |d, path| {
+                            // Hover off: the row's own button opens the folder's column beside
+                            // this one, shown while the pointer is on the row.
+                            d.child(
+                                div()
+                                    .id(("folder-menu-open", level_ix * 1000 + ix))
+                                    .invisible()
+                                    .group_hover(group, gpui::Styled::visible)
+                                    .size(theme::icon())
+                                    .flex_none()
+                                    .rounded(theme::r_4())
+                                    .border_1()
+                                    .border_color(theme::line())
+                                    .bg(theme::overlay())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::wash_strong()))
+                                    .child(
+                                        svg()
+                                            .path(Icon::ChevronRight.path())
+                                            .size(theme::icon_sm())
+                                            .text_color(theme::text()),
+                                    )
+                                    .on_click(crate::popup::listener_in(
+                                        owner,
+                                        cx,
+                                        move |this, _: &gpui::ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.expand_folder_level(level_ix, path.clone(), cx);
+                                        },
+                                    )),
+                            )
+                        })
                         .when_some(hovers, |d, hover| {
                             // The mod's Windows menu opens and closes its submenus once the
                             // pointer has moved onto a row and rested there; its preview shows

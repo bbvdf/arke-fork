@@ -89,6 +89,24 @@ on_off_row!(
     folder_sizes
 );
 
+on_off_row!(
+    folder_menu_hover,
+    Icon::Subfolders,
+    t!("settings.folder_menu_hover"),
+    Some(t!("settings.folder_menu_hover_desc")),
+    "folder-menu-hover",
+    folder_menu_hover
+);
+
+on_off_row!(
+    folder_menu_preview,
+    Icon::Preview,
+    t!("settings.folder_menu_preview"),
+    Some(t!("settings.folder_menu_preview_desc")),
+    "folder-menu-preview",
+    folder_menu_preview
+);
+
 /// "Show thumbnails"; network locations have a line of their own under it.
 pub(super) fn thumbnails(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     card(

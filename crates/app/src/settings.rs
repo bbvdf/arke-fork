@@ -864,6 +864,11 @@ pub(crate) struct Settings {
     pub(crate) history_tabs_max: usize,
     /// How many recent files the history button lists.
     pub(crate) history_files_max: usize,
+    /// A folder row in the file list's folder menu opens its column once the pointer rests on it
+    /// (off: the button at the row's end opens it).
+    pub(crate) folder_menu_hover: bool,
+    /// A file row in the folder menu shows its preview once the pointer rests on it.
+    pub(crate) folder_menu_preview: bool,
     /// The folders of the tabs opened most recently, newest first, across restarts: the
     /// history button's tabs.
     pub(crate) recent_tabs: Vec<std::path::PathBuf>,
@@ -1205,6 +1210,8 @@ impl Default for Settings {
             one_tab_per_folder: true,
             history_tabs_max: 20,
             history_files_max: 12,
+            folder_menu_hover: true,
+            folder_menu_preview: true,
             recent_tabs: Vec::new(),
             new_tab: NewTabAction::default(),
             last_tab: LastTabAction::default(),

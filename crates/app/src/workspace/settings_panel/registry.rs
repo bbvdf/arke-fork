@@ -798,6 +798,20 @@ pub(super) static ROWS: &[Row] = &[
     )
     .holds(on_off!(preview_pane)),
     Row::new(
+        (P::Browsing, G::Clicking, 90),
+        "folder-menu-hover",
+        "settings.folder_menu_hover",
+        files::folder_menu_hover,
+    )
+    .holds(on_off!(folder_menu_hover)),
+    Row::new(
+        (P::Browsing, G::Clicking, 100),
+        "folder-menu-preview",
+        "settings.folder_menu_preview",
+        files::folder_menu_preview,
+    )
+    .holds(on_off!(folder_menu_preview)),
+    Row::new(
         (P::Browsing, G::ViewSort, 10),
         "default-view",
         "settings.default_view",
