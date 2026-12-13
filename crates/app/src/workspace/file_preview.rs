@@ -37,6 +37,7 @@ pub(in crate::workspace) struct FilePreview {
     /// The pane whose list it is: a tab or side that no longer shows this folder takes the
     /// preview away before the next frame.
     pub(super) view: EntityId,
+    entries: std::sync::Weak<Vec<arke_core::Entry>>,
     /// Where the pointer was on it, in the window: the box goes beside that point.
     pub(super) position: Point<Pixels>,
     /// The window the box is drawn in, kept here so it closes with the preview.
@@ -109,6 +110,8 @@ impl Workspace {
             return;
         }
         self.preview_rest = None;
+        let Some(items) = self.active_view().read(cx).view() else { return };
+        let entries = std::sync::Arc::downgrade(&items);
         let waiting = path.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PREVIEW_DELAY).await;
@@ -126,7 +129,14 @@ impl Workspace {
                 if !this.previews_now(window.modifiers().shift, cx) {
                     return;
                 }
-                this.show_file_preview(waiting, cx);
+                let active = this.active_view();
+                if active.entity_id() != view || !active.read(cx).view().is_some_and(|items| {
+                    entries.ptr_eq(&std::sync::Arc::downgrade(&items))
+                }) {
+                    this.close_file_preview(cx);
+                    return;
+                }
+                this.show_file_preview(waiting, entries, cx);
             });
         });
         self.preview_rest = Some((path, task));
@@ -134,7 +144,7 @@ impl Workspace {
 
     /// Shows what `path` is beside the pointer: its window opens on the next frame and fills in
     /// when the read, on a thread of its own, answers.
-    fn show_file_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn show_file_preview(&mut self, path: PathBuf, entries: std::sync::Weak<Vec<arke_core::Entry>>, cx: &mut Context<Self>) {
         let Some((view, position)) = self
             .preview_pointer
             .as_ref()
@@ -146,6 +156,7 @@ impl Workspace {
         self.file_preview = Some(FilePreview {
             path: path.clone(),
             view,
+            entries,
             position,
             popup: crate::popup::Single::new(),
             content: PreviewContent::Loading,
@@ -236,6 +247,9 @@ impl Workspace {
         let stale = active.entity_id() != view || {
             let shown = active.read(cx);
             shown.display_path() != parent.as_deref()
+                || !shown.view().is_some_and(|items| {
+                    preview.entries.ptr_eq(&std::sync::Arc::downgrade(&items))
+                })
         };
         if stale {
             self.close_file_preview(cx);

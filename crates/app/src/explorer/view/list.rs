@@ -1667,7 +1667,8 @@ impl Explorer {
         // A refresh just landed: the list fades back in from blank (#612), styled in place.
         self.refresh_flash
             .list(div(), window)
-            .id("file-list")
+            // Do not reuse a hovered row's state across directories at the same index.
+            .id(Arc::<Path>::from(self.display_path().unwrap_or(Path::new(""))))
             .debug_selector(|| "file-list".to_owned())
             .a11y_list(|| self.list_a11y_label(), count)
             .key_context("FileList")
