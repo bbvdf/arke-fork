@@ -124,6 +124,7 @@ impl Workspace {
             );
         });
         self.pane_navigated(tab_ix, pane_ix, path, cx);
+        gpui::arke_tick("landed", pane_ix as u64);
     }
 
     /// History stepped onto a page, or off one back to the folder under it.

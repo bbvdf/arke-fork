@@ -205,6 +205,7 @@ impl Explorer {
         crate::global_search::GlobalSearch::wake(&path, cx);
         // Before the request: the listing is sorted the way the target folder is shown.
         let folder_view = self.folder_view_on_navigate(&path, kind, cx);
+        gpui::arke_tick("request", self.dir_service.current_gen() + 1);
         let generation = self.dir_service.navigate(
             path.clone(),
             ListOptions {

@@ -673,9 +673,18 @@ impl Platform for WindowsPlatform {
         let mut msg = MSG::default();
         unsafe {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let turn = std::time::Instant::now();
                 if !self.inner.translate_accelerator(&msg) {
                     _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if turn.elapsed().as_millis() >= 5 {
+                    gpui::arke_tick(match msg.message {
+                        15 => "paint_us",
+                        WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => "batch_us",
+                        0x100..=0x109 | 0x200..=0x20e => "input_us",
+                        _ => "other_us",
+                    }, turn.elapsed().as_micros() as u64);
                 }
             }
         }
@@ -1317,6 +1326,11 @@ impl WindowsPlatformInner {
     }
 
     fn translate_accelerator(&self, msg: &MSG) -> bool {
+        if matches!(msg.message, 0x100 | 0x104 | 0x201 | 0x202 | 0x204 | 0x205 | 0x207 | 0x208) {
+            unsafe extern "system" { fn GetTickCount() -> u32; }
+            let delay = unsafe { GetTickCount() }.wrapping_sub(msg.time);
+            gpui::arke_tick(if msg.message < 0x200 { "key_ms" } else { "button_ms" }, delay as u64);
+        }
         if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
             return false;
         }
@@ -1544,7 +1558,13 @@ impl WindowsPlatformInner {
                 }
                 let mut main_receiver = self.main_receiver.clone();
                 match main_receiver.try_pop() {
-                    Ok(Some(runnable)) => WindowsDispatcher::execute_runnable(runnable),
+                    Ok(Some(runnable)) => {
+                        let t = std::time::Instant::now();
+                        WindowsDispatcher::execute_runnable(runnable);
+                        if t.elapsed().as_millis() >= 5 {
+                            gpui::arke_tick("task_us", t.elapsed().as_micros() as u64);
+                        }
+                    },
                     _ => break 'timeout_loop,
                 }
             }
@@ -1557,7 +1577,13 @@ impl WindowsPlatformInner {
                 Ok(Some(runnable)) => {
                     self.dispatcher.wake_posted.store(true, Ordering::Release);
 
-                    WindowsDispatcher::execute_runnable(runnable);
+                    {
+                        let t = std::time::Instant::now();
+                        WindowsDispatcher::execute_runnable(runnable);
+                        if t.elapsed().as_millis() >= 5 {
+                            gpui::arke_tick("task_us", t.elapsed().as_micros() as u64);
+                        }
+                    };
                 }
                 _ => break 'tasks,
             }

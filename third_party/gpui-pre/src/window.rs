@@ -4110,7 +4110,9 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        let draw_start = std::time::Instant::now();
         self.platform_window.draw(&self.rendered_frame.scene);
+        crate::arke_tick("present_us", draw_start.elapsed().as_micros() as u64);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,

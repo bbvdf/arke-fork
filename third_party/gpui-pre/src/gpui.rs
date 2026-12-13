@@ -61,6 +61,29 @@ mod util;
 mod view;
 mod window;
 
+/// Local opt-in diagnostic. Keep file writes off the UI thread.
+#[doc(hidden)]
+pub fn arke_tick(stage: &'static str, value: u64) {
+    use std::{io::Write, sync::{OnceLock, mpsc}, time::Instant};
+    type Sample = (u128, &'static str, u64);
+    static TRACE: OnceLock<Option<(Instant, mpsc::SyncSender<Sample>)>> = OnceLock::new();
+    if let Some((start, tx)) = TRACE.get_or_init(|| {
+        let path = std::env::var_os("ARKE_NAV_TRACE")?;
+        let (tx, rx) = mpsc::sync_channel::<Sample>(8192);
+        std::thread::Builder::new().spawn(move || {
+            if let Ok(mut f) = std::fs::File::create_new(path) {
+                for (us, label, n) in rx {
+                    let _ = writeln!(f, "{us} {label} {n}");
+                }
+            }
+        }).ok()?;
+        Some((Instant::now(), tx))
+    }) {
+        let _ = tx.try_send((start.elapsed().as_micros(), stage, value));
+    }
+}
+
+
 #[cfg(feature = "profiler")]
 mod debug_overlay;
 #[cfg(feature = "profiler")]

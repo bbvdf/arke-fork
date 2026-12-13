@@ -199,6 +199,7 @@ impl Explorer {
                 if let Some(pending) = self.pending.take_if(|p| p.generation == generation) {
                     let folder_view = pending.folder_view;
                     let kind = pending.kind;
+                    gpui::arke_tick("commit", generation);
                     let stepped = self.commit_navigation(pending, &path, sorted_by);
                     self.folder_view_on_commit(folder_view, cx);
                     cx.emit(ExplorerEvent::Navigated {
@@ -211,6 +212,7 @@ impl Explorer {
                     return;
                 };
                 let outcome = model.set_snapshot(entries, sorted_by, complete);
+                gpui::arke_tick("snapshot", generation);
                 self.hidden_count = hidden_count;
                 self.showing_cached = cached;
                 if complete {
